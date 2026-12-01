@@ -24,8 +24,6 @@
  * Whether the effect should be removed after the first run.
  * @property {AbortSignal} [signal]
  * An AbortSignal to be used to ignore the effect if it is aborted.
- * @property {boolean} [weak]
- * Whether the effect should be weakly referenced. This means that the effect will be garbage collected if there are no other references to it.
  * @property {number} [priority]
  * The priority of the effect. Higher priority effects are executed first. The default priority is 0.
  */
@@ -94,6 +92,24 @@ const cellErrors = [];
  */
 function triggerUpdate() {
   IS_UPDATING = true;
+  try {
+    runUpdateCycle();
+  } catch (e) {
+    // An unexpected failure must not leave the engine stuck in "updating"
+    // mode, or every later write would be queued and never processed.
+    for (const cell of UPDATE_BUFFER) {
+      cell[IsScheduled] = false;
+      if (cell instanceof DerivedCell) cell[Deferred] = false;
+    }
+    cellErrors.push(toError(e));
+  } finally {
+    IS_UPDATING = false;
+    UPDATE_BUFFER.length = 0;
+  }
+  throwAnyErrors();
+}
+
+function runUpdateCycle() {
   let currentDepth = 0;
   let lastProcessedCellIndex = 0;
   while (lastProcessedCellIndex < UPDATE_BUFFER.length) {
@@ -161,11 +177,22 @@ function triggerUpdate() {
       }
     }
   }
+}
 
-  IS_UPDATING = false;
-  UPDATE_BUFFER.length = 0;
-  lastProcessedCellIndex = 0;
-  throwAnyErrors();
+/**
+ * Normalizes a thrown value into an Error so it can be reported.
+ * @param {unknown} value
+ * @returns {Error}
+ */
+function toError(value) {
+  if (value instanceof Error) return value;
+  let description;
+  try {
+    description = String(value);
+  } catch {
+    description = Object.prototype.toString.call(value);
+  }
+  return new Error(`Non-Error value thrown: ${description}`, { cause: value });
 }
 
 function throwAnyErrors() {
@@ -185,32 +212,18 @@ class Effect {
   options;
 
   /**
-   * @type {WeakRef<(newValue: T) => void> | ((newValue: T) => void) }
+   * @readonly
+   * @type {(newValue: T) => void}
    */
-  #callback;
+  callback;
 
   /**
    * @param {(newValue: T) => void} callback
    * @param {EffectOptions} [options]
    */
   constructor(callback, options) {
-    if (options?.weak) {
-      this.#callback = new WeakRef(callback);
-    } else {
-      this.#callback = callback;
-    }
+    this.callback = callback;
     this.options = options;
-  }
-
-  /**
-   * Returns the callback function, if it still exists.
-   * @returns {((newValue: T) => void) | undefined}
-   */
-  get callback() {
-    if (this.#callback instanceof WeakRef) {
-      return this.#callback.deref();
-    }
-    return this.#callback;
   }
 }
 
@@ -250,10 +263,7 @@ export class LocalContext {
     }
 
     for (const [cell, effects] of this.effects) {
-      for (const effect of effects) {
-        const callback = effect.callback;
-        if (callback !== undefined) cell.ignore(callback);
-      }
+      for (const effect of effects) cell.ignore(effect.callback);
     }
 
     this.derivations.clear();
@@ -390,34 +400,44 @@ export class Cell {
    * @returns {() => void} A function that can be called to remove the effect.
    */
   listen(callback, options) {
-    let effect = callback;
-
     if (options?.signal?.aborted) {
       return () => {};
     }
+    return this.#subscribe(callback, options);
+  }
 
-    options?.signal?.addEventListener('abort', () => {
-      this.ignore(effect);
-    });
-
-    if (options?.once) {
-      effect = () => {
-        callback(this.wvalue);
-        this.ignore(effect);
-      };
+  /**
+   * Registers an effect (or reuses the existing registration for the same
+   * callback) and returns a function that removes it.
+   * @param {(newValue: T) => void} callback
+   * @param {EffectOptions} [options]
+   * @returns {() => void}
+   */
+  #subscribe(callback, options) {
+    let container;
+    for (const effect of this.#effects) {
+      if (effect.callback === callback) {
+        container = effect;
+        break;
+      }
     }
-
-    const isAlreadySubscribed = this.#effects.some((effect) => {
-      return effect.callback === callback;
-    });
-
-    if (!isAlreadySubscribed) {
-      const effectContainer = new Effect(effect, options);
-      insertEffect(this.#effects, effectContainer);
-      addEffectToCurrentContext(this, effectContainer);
+    if (container === undefined) {
+      container = new Effect(callback, options);
+      insertEffect(this.#effects, container);
+      addEffectToCurrentContext(this, container);
     }
+    const effect = container;
+    const remove = () => this.#removeEffect(effect);
+    options?.signal?.addEventListener('abort', remove, { once: true });
+    return remove;
+  }
 
-    return () => this.ignore(effect);
+  /**
+   * @param {Effect<T>} container
+   */
+  #removeEffect(container) {
+    const index = this.#effects.indexOf(container);
+    if (index !== -1) this.#effects.splice(index, 1);
   }
 
   /**
@@ -427,39 +447,23 @@ export class Cell {
    * @returns {() => void} A function that can be called to remove the effect.
    */
   runAndListen(callback, options) {
-    const cb = callback;
-
     try {
-      cb(this.wvalue);
+      callback(this.wvalue);
     } catch (e) {
-      if (e instanceof Error) {
-        cellErrors.push(e);
-      }
+      cellErrors.push(toError(e));
     }
 
-    if (options?.signal?.aborted) {
+    // `once` is satisfied by the immediate run, and an aborted signal means
+    // the effect is never registered. Errors from the immediate run must
+    // still be reported here rather than leaking into a later update.
+    if (options?.signal?.aborted || options?.once) {
+      throwAnyErrors();
       return () => {};
     }
 
-    options?.signal?.addEventListener('abort', () => {
-      this.ignore(cb);
-    });
-
-    if (options?.once) return () => this.ignore(cb);
-
-    const isAlreadySubscribed = this.#effects.some((e) => {
-      return e.callback === callback;
-    });
-
-    if (!isAlreadySubscribed) {
-      const effectContainer = new Effect(cb, options);
-      insertEffect(this.#effects, effectContainer);
-      addEffectToCurrentContext(this, effectContainer);
-    }
-
+    const remove = this.#subscribe(callback, options);
     throwAnyErrors();
-
-    return () => this.ignore(cb);
+    return remove;
   }
 
   /**
@@ -486,12 +490,12 @@ export class Cell {
     // Make a copy to avoid issues if effects are removed during iteration (e.g., once: true)
     const effects = [...this.#effects];
 
-    let hasUndefinedEffect = false;
-    for (const { callback: watcher } of effects) {
-      if (watcher === undefined) {
-        hasUndefinedEffect = true;
-        continue;
-      }
+    for (const effect of effects) {
+      const watcher = effect.callback;
+
+      // Remove `once` effects before they run, so a throwing callback cannot
+      // keep them registered.
+      if (effect.options?.once) this.#removeEffect(effect);
 
       if (BATCH_NESTING_LEVEL > 0) {
         BATCHED_EFFECTS.set(watcher, wvalue);
@@ -499,16 +503,9 @@ export class Cell {
         try {
           watcher(wvalue);
         } catch (e) {
-          if (e instanceof Error) {
-            cellErrors.push(e);
-          }
+          cellErrors.push(toError(e));
         }
       }
-    }
-    if (hasUndefinedEffect) {
-      this.#effects = this.#effects.filter(
-        (effect) => effect.callback !== undefined,
-      );
     }
   }
 
@@ -778,11 +775,11 @@ export class Cell {
       try {
         value = callback();
       } catch (e) {
-        if (e instanceof Error) cellErrors.push(e);
+        cellErrors.push(toError(e));
       }
       if (isOutermost && !wasUpdating) triggerUpdate();
     } catch (e) {
-      if (e instanceof Error) cellErrors.push(e);
+      cellErrors.push(toError(e));
     } finally {
       BATCH_NESTING_LEVEL--;
       IS_UPDATING = wasUpdating;
@@ -794,7 +791,7 @@ export class Cell {
           try {
             effect(effectValue);
           } catch (e) {
-            if (e instanceof Error) cellErrors.push(e);
+            cellErrors.push(toError(e));
           }
         }
       }
@@ -845,7 +842,7 @@ export class DerivedCell extends Cell {
       try {
         return computedFn();
       } catch (e) {
-        if (e instanceof Error) cellErrors.push(e);
+        cellErrors.push(toError(e));
         return this.wvalue;
       } finally {
         const [, depth] = /** @type {[this, number, Set<Cell<any>>]} */ (
@@ -1003,8 +1000,11 @@ export class AsyncCell extends DerivedCell {
 
   /**
    * @param {(get: <T>(cell: Cell<T>) => T, signal: AbortSignal) => T | Promise<T>} fn
+   * @param {boolean} [initialRunIsPlaceholder] When true, the first run is a
+   *   placeholder (as with tasks) and is treated as already settled, so the
+   *   next run notifies listeners and children like any later change.
    */
-  constructor(fn) {
+  constructor(fn, initialRunIsPlaceholder = false) {
     const initialState = /** @type {Promise<T>} */ (Promise.resolve(null));
     super(() => initialState);
     this.#pendingPromise = new Promise((resolve) => {
@@ -1141,6 +1141,7 @@ export class AsyncCell extends DerivedCell {
     };
     // First call.
     this.computedFn();
+    if (initialRunIsPlaceholder) lastStablePromise = this.wvalue;
   }
 
   /**
@@ -1388,12 +1389,13 @@ export class AsyncTaskCell extends AsyncCell {
       return fn(capturedInput, this._signal);
     };
 
-    super(computedFn);
+    // The constructor's run is a placeholder, so the first runWith is
+    // propagated by AsyncCell like any other change.
+    super(computedFn, true);
 
     // AsyncTaskCell should not be pending until runWith is called
     this.pending.set(false);
 
-    let hasExecuted = false;
     this.update = this.update.bind(this);
 
     /**
@@ -1424,30 +1426,9 @@ export class AsyncTaskCell extends AsyncCell {
      * ```
      */
     this.runWith = (input) => {
-      const isFirstExecution = !hasExecuted;
       currentInput = input;
       hasInput = true;
-      const value = this.computedFn();
-      hasExecuted = true;
-
-      // For the first execution, we need to manually trigger an update
-      // since AsyncCell skips update() for the initial state.
-      // We also need to schedule AsyncDerivedCell children for recomputation.
-      if (isFirstExecution) {
-        value.then(() => {
-          this.update();
-          // Schedule AsyncDerivedCell children for recomputation
-          for (const child of this.derivations) {
-            if (child instanceof AsyncDerivedCell && !child[IsScheduled]) {
-              UPDATE_BUFFER.push(child);
-              child[IsScheduled] = true;
-            }
-          }
-          if (!IS_UPDATING) triggerUpdate();
-        });
-      }
-
-      return value;
+      return this.computedFn();
     };
   }
 }
@@ -1478,12 +1459,16 @@ export class CellUpdateError extends Error {
 
 /**
  * Recursively compares two values for deep equality.
+ * Cyclic structures are supported: a pair already under comparison is assumed
+ * equal, so recursion always terminates.
  * @param {any} a - The first value to compare.
  * @param {any} b - The second value to compare.
+ * @param {Map<object, Set<object>>} [seen] - Pairs currently being compared.
  * @returns {boolean} - True if the values are deeply equal, false otherwise.
  */
-function deepEqual(a, b) {
-  if (a === b) return true;
+function deepEqual(a, b, seen) {
+  // NaN is the only value not equal to itself; treat NaN as equal to NaN.
+  if (a === b || (a !== a && b !== b)) return true;
 
   if (
     a === null ||
@@ -1496,6 +1481,16 @@ function deepEqual(a, b) {
 
   if (a.constructor !== b.constructor) return false;
 
+  if (seen === undefined) seen = new Map();
+  let partners = seen.get(a);
+  if (partners === undefined) {
+    partners = new Set();
+    seen.set(a, partners);
+  } else if (partners.has(b)) {
+    return true;
+  }
+  partners.add(b);
+
   if (a instanceof Date) return a.getTime() === b.getTime();
 
   if (a instanceof RegExp) return a.source === b.source && a.flags === b.flags;
@@ -1503,7 +1498,7 @@ function deepEqual(a, b) {
   if (a instanceof Map) {
     if (a.size !== b.size) return false;
     for (const [key, value] of a) {
-      if (!b.has(key) || !deepEqual(value, b.get(key))) {
+      if (!b.has(key) || !deepEqual(value, b.get(key), seen)) {
         return false;
       }
     }
@@ -1523,7 +1518,7 @@ function deepEqual(a, b) {
     if (length !== b.length) return false;
 
     for (let i = 0; i < length; i++) {
-      if (!deepEqual(a[i], b[i])) return false;
+      if (!deepEqual(a[i], b[i], seen)) return false;
     }
     return true;
   }
@@ -1542,7 +1537,7 @@ function deepEqual(a, b) {
     const key = keysA[i];
     if (
       !Object.prototype.hasOwnProperty.call(b, key) ||
-      !deepEqual(a[key], b[key])
+      !deepEqual(a[key], b[key], seen)
     ) {
       return false;
     }

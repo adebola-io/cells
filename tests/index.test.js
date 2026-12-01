@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { Cell, SourceCell } from '../library/index.js';
+import { Cell, CellUpdateError, SourceCell } from '../library/index.js';
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -3782,13 +3782,6 @@ describe('Effect options', () => {
 		expect(stream).toBe('Hello, World!');
 	});
 
-	test('Effects should be weakly referenced if specified', () => {
-		const cell = Cell.source(1);
-		const callback = vi.fn();
-		cell.listen(callback, { weak: true });
-		cell.set(2);
-		expect(callback).toHaveBeenCalledTimes(1);
-	});
 });
 
 describe('Cell options', () => {
@@ -5093,5 +5086,161 @@ describe('Cell.task()', () => {
 
 		const result = await combined.get();
 		expect(result).toBe(23); // (5 * 2) + (3 + 10)
+	});
+});
+
+describe('Regressions', () => {
+	const tick = () => new Promise((r) => setTimeout(r, 0));
+
+	test('ignore() removes a once listener', () => {
+		const cell = Cell.source(0);
+		const callback = vi.fn();
+		cell.listen(callback, { once: true });
+		cell.ignore(callback);
+		cell.set(1);
+		expect(callback).not.toHaveBeenCalled();
+	});
+
+	test('a throwing once listener only runs once', () => {
+		const cell = Cell.source(0);
+		const callback = vi.fn(() => {
+			throw new Error('boom');
+		});
+		cell.listen(callback, { once: true });
+		expect(() => cell.set(1)).toThrow(CellUpdateError);
+		expect(() => cell.set(2)).not.toThrow();
+		expect(() => cell.set(3)).not.toThrow();
+		expect(callback).toHaveBeenCalledTimes(1);
+	});
+
+	test('registering the same once listener twice runs it once', () => {
+		const cell = Cell.source(0);
+		const callback = vi.fn();
+		cell.listen(callback, { once: true });
+		cell.listen(callback, { once: true });
+		cell.set(1);
+		expect(callback).toHaveBeenCalledTimes(1);
+	});
+
+	test('runAndListen errors are thrown at the call site, not later', () => {
+		const cell = Cell.source(0);
+		const fail = () => {
+			throw new Error('initial run');
+		};
+		expect(() => cell.runAndListen(fail, { once: true })).toThrow(
+			CellUpdateError,
+		);
+		const controller = new AbortController();
+		controller.abort();
+		expect(() =>
+			cell.runAndListen(fail, { signal: controller.signal }),
+		).toThrow(CellUpdateError);
+
+		const other = Cell.source(0);
+		other.listen(() => {});
+		expect(() => other.set(1)).not.toThrow();
+	});
+
+	test('setting NaN to NaN is not a change', () => {
+		const cell = Cell.source(NaN);
+		const callback = vi.fn();
+		cell.listen(callback);
+		cell.set(NaN);
+		expect(callback).not.toHaveBeenCalled();
+	});
+
+	test('cyclic values are compared without overflowing', () => {
+		const make = (v) => {
+			const o = { v };
+			o.self = o;
+			return o;
+		};
+		const cell = Cell.source(make(1));
+		const callback = vi.fn();
+		cell.listen(callback);
+		cell.set(make(1));
+		expect(callback).not.toHaveBeenCalled();
+		cell.set(make(2));
+		expect(callback).toHaveBeenCalledTimes(1);
+	});
+
+	test('a failure inside an update cycle does not stop later updates', () => {
+		const source = Cell.source(0);
+		const derived = Cell.derived(() => {
+			source.get();
+			const o = { v: 1 };
+			o.self = o;
+			return o;
+		});
+		derived.listen(() => {});
+		source.set(1);
+
+		const a = Cell.source(1);
+		const doubled = Cell.derived(() => a.get() * 2);
+		const callback = vi.fn();
+		a.listen(callback);
+		a.set(5);
+		expect(doubled.get()).toBe(10);
+		expect(callback).toHaveBeenCalledTimes(1);
+	});
+
+	test('the first task run notifies listeners and async children once', async () => {
+		const task = Cell.task(async (x) => x * 2);
+		await tick();
+		const callback = vi.fn();
+		task.listen(callback);
+		let childRuns = 0;
+		const child = Cell.derivedAsync(async (get) => {
+			childRuns++;
+			return await get(task);
+		});
+		await tick();
+		childRuns = 0;
+
+		await task.runWith(1);
+		await tick();
+		await tick();
+		expect(callback).toHaveBeenCalledTimes(1);
+		expect(childRuns).toBe(1);
+		expect(await child.get()).toBe(2);
+	});
+
+	test('the first task run in the same tick as creation still notifies', async () => {
+		const task = Cell.task(async (x) => x * 2);
+		const callback = vi.fn();
+		task.listen(callback);
+		await task.runWith(1);
+		await tick();
+		expect(callback).toHaveBeenCalledTimes(1);
+	});
+
+	test('non-Error throws are reported, not swallowed', () => {
+		expect(() =>
+			Cell.batch(() => {
+				throw 'not an Error';
+			}),
+		).toThrow(CellUpdateError);
+
+		const cell = Cell.source(0);
+		cell.listen(() => {
+			throw 'effect';
+		});
+		try {
+			cell.set(1);
+			expect.unreachable();
+		} catch (e) {
+			expect(e).toBeInstanceOf(CellUpdateError);
+			expect(e.errors[0].cause).toBe('effect');
+		}
+	});
+
+	test('an aborted signal removes the listener', () => {
+		const cell = Cell.source(0);
+		const controller = new AbortController();
+		const callback = vi.fn();
+		cell.listen(callback, { signal: controller.signal });
+		controller.abort();
+		cell.set(1);
+		expect(callback).not.toHaveBeenCalled();
 	});
 });
