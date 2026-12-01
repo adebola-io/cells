@@ -45,6 +45,7 @@ const FLAG_HAS_EFFECTS = 32;
 const FLAG_MULTI_EFFECTS = 64;
 const FLAG_MAYBE_DIRTY = 128;
 const FLAG_DIRTY = 256;
+const FLAG_NOTIFY = 512;
 
 const DisposeCell = Symbol();
 const DisposeAsyncCell = Symbol();
@@ -391,8 +392,35 @@ function clearMarkedCells() {
 }
 
 /**
+ * Iteratively marks transitive downstream cells reachable synchronously in the
+ * current wave with `FLAG_MAYBE_DIRTY`. Does not cross `Async -> Async` edges
+ * because starting an async cell does not synchronously trigger downstream async cells.
+ * @param {number} markTop
+ */
+function markDownstreamFromStack(markTop) {
+  while (markTop > 0) {
+    const cur = /** @type {import('../types/internal.d.ts').InternalCell} */ (
+      MARK_STACK[--markTop]
+    );
+    MARK_STACK[markTop] = null;
+    const curIsAsync = (cur._flags & FLAG_ASYNC_DERIVED) !== 0;
+    for (let link = cur._subsHead; link !== null; link = link.nextSub) {
+      const sub = link.sub;
+      const subFlags = sub._flags;
+      if ((subFlags & FLAG_MAYBE_DIRTY) !== 0) continue;
+      if (curIsAsync && (subFlags & FLAG_ASYNC_DERIVED) !== 0) continue;
+      sub._flags = subFlags | FLAG_MAYBE_DIRTY;
+      MARKED_CELLS[markedLen++] = sub;
+      if (sub._subsHead !== null) {
+        MARK_STACK[markTop++] = sub;
+      }
+    }
+  }
+}
+
+/**
  * Marks direct dependents of a changed source as `FLAG_DIRTY | FLAG_MAYBE_DIRTY`
- * (enqueuing them) and iteratively marks transitive sync dependents as
+ * (enqueuing them) and iteratively marks transitive downstream dependents as
  * `FLAG_MAYBE_DIRTY` so dynamic branch switches can pull stale targets on demand.
  * @param {import('../types/internal.d.ts').InternalCell} source
  */
@@ -401,10 +429,7 @@ function scheduleFromSource(source) {
   for (let link = source._subsHead; link !== null; link = link.nextSub) {
     const sub = link.sub;
     const subFlags = sub._flags;
-    if (
-      (subFlags & (FLAG_MAYBE_DIRTY | FLAG_ASYNC_DERIVED)) === 0 &&
-      sub._subsHead !== null
-    ) {
+    if ((subFlags & FLAG_MAYBE_DIRTY) === 0 && sub._subsHead !== null) {
       MARK_STACK[markTop++] = sub;
     }
     sub._flags = subFlags | FLAG_MAYBE_DIRTY | FLAG_DIRTY;
@@ -413,23 +438,7 @@ function scheduleFromSource(source) {
       enqueueCell(sub, sub._depth);
     }
   }
-
-  while (markTop > 0) {
-    const cur = /** @type {import('../types/internal.d.ts').InternalCell} */ (
-      MARK_STACK[--markTop]
-    );
-    MARK_STACK[markTop] = null;
-    for (let link = cur._subsHead; link !== null; link = link.nextSub) {
-      const sub = link.sub;
-      const subFlags = sub._flags;
-      if ((subFlags & (FLAG_MAYBE_DIRTY | FLAG_ASYNC_DERIVED)) !== 0) continue;
-      sub._flags = subFlags | FLAG_MAYBE_DIRTY;
-      MARKED_CELLS[markedLen++] = sub;
-      if (sub._subsHead !== null) {
-        MARK_STACK[markTop++] = sub;
-      }
-    }
-  }
+  if (markTop > 0) markDownstreamFromStack(markTop);
 }
 
 function resetSchedulerOnError() {
@@ -454,7 +463,9 @@ function resetSchedulerOnError() {
   }
   clearMarkedCells();
   for (let i = 0; i < notifyLen; i++) {
+    const cell = NOTIFY_BUFFER[i];
     NOTIFY_BUFFER[i] = null;
+    if (cell !== null) cell._flags &= ~FLAG_NOTIFY;
   }
   notifyLen = 0;
 }
@@ -533,7 +544,11 @@ function recomputeDerived(derived) {
 function evaluateDerivedInWave(derived) {
   if (!recomputeDerived(derived)) return false;
 
-  if ((derived._flags & FLAG_HAS_EFFECTS) !== 0) {
+  if (
+    (derived._flags & (FLAG_HAS_EFFECTS | FLAG_NOTIFY)) ===
+    FLAG_HAS_EFFECTS
+  ) {
+    derived._flags |= FLAG_NOTIFY;
     NOTIFY_BUFFER[notifyLen++] = derived;
   }
   for (let link = derived._subsHead; link !== null; link = link.nextSub) {
@@ -549,14 +564,59 @@ function evaluateDerivedInWave(derived) {
 }
 
 /**
- * Iteratively resolves a `FLAG_MAYBE_DIRTY` DerivedCell and its dirty upstream
- * ancestors on demand when a dynamic branch switch reads it before its depth
- * bucket runs. Zero JS call-stack recursion over arbitrary chain depths.
+ * Evaluates a dirty AsyncDerivedCell during an active update wave, isolating
+ * synchronous `activeDerived` tracking state, then schedules its direct
+ * non-async subscribers and marks their transitive downstream dependents
+ * `FLAG_MAYBE_DIRTY` so dynamic branch switches cannot read stale values.
+ * @param {import('../types/internal.d.ts').InternalDerived} asyncCell
+ */
+function evaluateAsyncDerivedInWave(asyncCell) {
+  asyncCell._flags &= ~(FLAG_MAYBE_DIRTY | FLAG_DIRTY);
+
+  const prevDerived = activeDerived;
+  const prevMaxDepth = activeMaxDepth;
+  const prevRunVersion = activeRunVersion;
+  const prevDepCursor = activeDepCursor;
+  const prevLastMatched = activeLastMatched;
+  activeDerived = null;
+  try {
+    asyncCell.computedFn();
+  } finally {
+    activeDerived = prevDerived;
+    activeMaxDepth = prevMaxDepth;
+    activeRunVersion = prevRunVersion;
+    activeDepCursor = prevDepCursor;
+    activeLastMatched = prevLastMatched;
+  }
+
+  let markTop = 0;
+  for (let link = asyncCell._subsHead; link !== null; link = link.nextSub) {
+    const sub = link.sub;
+    const subFlags = sub._flags;
+    if ((subFlags & FLAG_ASYNC_DERIVED) !== 0) continue;
+    if ((subFlags & FLAG_MAYBE_DIRTY) === 0 && sub._subsHead !== null) {
+      MARK_STACK[markTop++] = sub;
+    }
+    sub._flags = subFlags | FLAG_MAYBE_DIRTY | FLAG_DIRTY;
+    if ((subFlags & FLAG_SCHEDULED) === 0) {
+      sub._flags |= FLAG_SCHEDULED;
+      enqueueCell(sub, sub._depth);
+    }
+  }
+  if (markTop > 0) markDownstreamFromStack(markTop);
+}
+
+/**
+ * Iteratively resolves a `FLAG_MAYBE_DIRTY` DerivedCell (or AsyncDerivedCell)
+ * and its dirty upstream ancestors on demand when a dynamic branch switch reads
+ * it before its depth bucket runs. Zero JS call-stack recursion over arbitrary
+ * chain depths.
  * @param {import('../types/internal.d.ts').InternalCell} target
  */
 function pullDirty(target) {
   if ((target._flags & FLAG_MAYBE_DIRTY) === 0) return;
-  if ((target._flags & (FLAG_DERIVED | FLAG_ASYNC_DERIVED)) !== FLAG_DERIVED) {
+  if ((target._flags & FLAG_DERIVED) === 0) return;
+  if ((target._flags & (FLAG_ASYNC | FLAG_ASYNC_DERIVED)) === FLAG_ASYNC) {
     return;
   }
 
@@ -577,9 +637,11 @@ function pullDirty(target) {
     while (link !== null) {
       const dep = link.dep;
       link = link.nextDep;
+      const depFlags = dep._flags;
       if (
-        (dep._flags & (FLAG_MAYBE_DIRTY | FLAG_DERIVED | FLAG_ASYNC_DERIVED)) ===
-        (FLAG_MAYBE_DIRTY | FLAG_DERIVED)
+        (depFlags & (FLAG_MAYBE_DIRTY | FLAG_DERIVED)) ===
+          (FLAG_MAYBE_DIRTY | FLAG_DERIVED) &&
+        (depFlags & (FLAG_ASYNC | FLAG_ASYNC_DERIVED)) !== FLAG_ASYNC
       ) {
         edgeStack[top] = link;
         const derivedDep =
@@ -598,7 +660,13 @@ function pullDirty(target) {
       edgeStack.pop();
       const flags = node._flags;
       if ((flags & FLAG_MAYBE_DIRTY) === 0) continue;
-      if ((flags & FLAG_DIRTY) !== 0) {
+      if ((flags & FLAG_ASYNC_DERIVED) !== 0) {
+        if ((flags & FLAG_DIRTY) !== 0) {
+          evaluateAsyncDerivedInWave(node);
+        } else {
+          node._flags = flags & ~FLAG_MAYBE_DIRTY;
+        }
+      } else if ((flags & FLAG_DIRTY) !== 0) {
         evaluateDerivedInWave(node);
       } else {
         node._flags = flags & ~FLAG_MAYBE_DIRTY;
@@ -631,27 +699,18 @@ function runUpdateCycle() {
             continue;
           }
 
-          if ((flags & FLAG_ASYNC_DERIVED) !== 0) {
-            cell._flags = flags & ~(FLAG_MAYBE_DIRTY | FLAG_DIRTY);
-            /** @type {import('../types/internal.d.ts').InternalDerived} */ (
-              cell
-            ).computedFn();
-            for (let link = cell._subsHead; link !== null; link = link.nextSub) {
-              const sub = link.sub;
-              const subFlags = sub._flags;
-              if ((subFlags & FLAG_ASYNC_DERIVED) !== 0) continue;
-              sub._flags = subFlags | FLAG_MAYBE_DIRTY | FLAG_DIRTY;
-              if ((subFlags & FLAG_SCHEDULED) === 0) {
-                sub._flags |= FLAG_SCHEDULED;
-                enqueueCell(sub, sub._depth);
-              }
-            }
+          // Skip if already resolved earlier via pullDirty()
+          if ((flags & FLAG_DIRTY) === 0) {
             cell = next;
             continue;
           }
 
-          // Skip if already resolved earlier via pullDirty()
-          if ((flags & FLAG_DIRTY) === 0) {
+          if ((flags & FLAG_ASYNC_DERIVED) !== 0) {
+            evaluateAsyncDerivedInWave(
+              /** @type {import('../types/internal.d.ts').InternalDerived} */ (
+                cell
+              ),
+            );
             cell = next;
             continue;
           }
@@ -665,7 +724,11 @@ function runUpdateCycle() {
             continue;
           }
 
-          if ((derived._flags & FLAG_HAS_EFFECTS) !== 0) {
+          if (
+            (derived._flags & (FLAG_HAS_EFFECTS | FLAG_NOTIFY)) ===
+            FLAG_HAS_EFFECTS
+          ) {
+            derived._flags |= FLAG_NOTIFY;
             NOTIFY_BUFFER[notifyLen++] = derived;
           }
 
@@ -698,7 +761,11 @@ function runUpdateCycle() {
           }
         } else {
           // SourceCell at depth 0
-          if ((flags & FLAG_HAS_EFFECTS) !== 0) {
+          if (
+            (flags & (FLAG_HAS_EFFECTS | FLAG_NOTIFY)) ===
+            FLAG_HAS_EFFECTS
+          ) {
+            cell._flags |= FLAG_NOTIFY;
             NOTIFY_BUFFER[notifyLen++] = cell;
           }
           if (cell._subsHead !== null) {
@@ -718,7 +785,10 @@ function runUpdateCycle() {
     for (let i = 0; i < count; i++) {
       const cell = NOTIFY_BUFFER[i];
       NOTIFY_BUFFER[i] = null;
-      if (cell !== null) cell.update();
+      if (cell !== null) {
+        cell._flags &= ~FLAG_NOTIFY;
+        cell.update();
+      }
     }
   }
 }
@@ -2127,7 +2197,8 @@ function dispatchSourceChange(cell) {
     // Direct source dispatch: skip depth-0 bucket roundtrip
     IS_UPDATING = true;
     try {
-      if ((cell._flags & FLAG_HAS_EFFECTS) !== 0) {
+      if ((cell._flags & (FLAG_HAS_EFFECTS | FLAG_NOTIFY)) === FLAG_HAS_EFFECTS) {
+        cell._flags |= FLAG_NOTIFY;
         NOTIFY_BUFFER[notifyLen++] = cell;
       }
       scheduleFromSource(cell);
@@ -2388,6 +2459,9 @@ export class AsyncCell extends DerivedCell {
         const dep = /** @type {import('../types/internal.d.ts').InternalCell} */ (
           /** @type {unknown} */ (cell)
         );
+        if ((dep._flags & FLAG_MAYBE_DIRTY) !== 0) {
+          pullDirty(dep);
+        }
         if ((dep._flags & FLAG_DISPOSED) === 0) {
           const depDepth = dep._depth;
           if (depDepth > maxDepth) maxDepth = depDepth;
@@ -2566,6 +2640,7 @@ export class AsyncCell extends DerivedCell {
 
           if (!wasInitial && state.changed) {
             let scheduledAny = false;
+            let markTop = 0;
             for (let link = self._subsHead; link !== null; link = link.nextSub) {
               const child = link.sub;
               if ((child._flags & FLAG_ASYNC_DERIVED) === 0) continue;
@@ -2577,12 +2652,20 @@ export class AsyncCell extends DerivedCell {
               if (asyncChild.pending.peek() && !asyncChild._hasConsumed(this)) {
                 continue;
               }
+              if (
+                (asyncChild._flags & FLAG_MAYBE_DIRTY) === 0 &&
+                asyncChild._subsHead !== null
+              ) {
+                MARK_STACK[markTop++] = asyncChild;
+              }
+              asyncChild._flags |= FLAG_MAYBE_DIRTY | FLAG_DIRTY;
               if ((asyncChild._flags & FLAG_SCHEDULED) === 0) {
-                asyncChild._flags |= FLAG_SCHEDULED | FLAG_DIRTY;
+                asyncChild._flags |= FLAG_SCHEDULED;
                 enqueueCell(asyncChild, asyncChild._depth);
                 scheduledAny = true;
               }
             }
+            if (markTop > 0) markDownstreamFromStack(markTop);
             if (scheduledAny && !IS_UPDATING) {
               try {
                 triggerUpdate();

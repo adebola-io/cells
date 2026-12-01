@@ -5506,6 +5506,98 @@ describe('Regressions', () => {
 			ctx.destroy();
 		}
 	});
+
+	test('async-started updates mark full downstream graph and never glitch or double-notify listeners', async () => {
+		const src = Cell.source(1);
+		const asyncA = Cell.derivedAsync(async (get) => {
+			const v = get(src);
+			await tick();
+			return v;
+		});
+		let bGen = 0;
+		const asyncB = Cell.derivedAsync(async (get) => {
+			bGen++;
+			return (await get(asyncA)) * 10;
+		});
+
+		const step1 = Cell.derived(() => {
+			asyncB.get();
+			return bGen;
+		});
+		const step2 = Cell.derived(() => step1.get());
+		const step3 = Cell.derived(() => step2.get());
+
+		let shouldSwitch = false;
+		const seenComputations = [];
+		const switcher = Cell.derived(() => {
+			asyncB.get();
+			if (!shouldSwitch) return 'initial';
+			const deep = step3.get();
+			const status = deep === bGen ? 'consistent' : 'GLITCH';
+			seenComputations.push(status);
+			return status;
+		});
+
+		expect(await asyncB.get()).toBe(10);
+		expect(switcher.get()).toBe('initial');
+
+		const listenerValues = [];
+		switcher.listen((val) => listenerValues.push(val));
+
+		shouldSwitch = true;
+		src.set(2);
+		expect(await asyncB.get()).toBe(20);
+		await tick();
+
+		expect(seenComputations).toEqual(['consistent']);
+		expect(listenerValues).toEqual(['consistent']);
+		expect(switcher.get()).toBe('consistent');
+
+		// Cross-branch async-started update: asyncA triggers asyncB1 (shallow) and asyncB2 (deeper).
+		// A derived reading asyncB1 dynamically switches to a derived 2 steps below asyncB2.
+		const padSrc = Cell.source(0);
+		const pad1 = Cell.derived(() => padSrc.get());
+		const pad2 = Cell.derived(() => pad1.get());
+		const pad3 = Cell.derived(() => pad2.get());
+		let b2Gen = 0;
+		const asyncB1 = Cell.derivedAsync(async (get) => (await get(asyncA)) + 1);
+		const asyncB2 = Cell.derivedAsync(async (get) => {
+			get(pad3);
+			b2Gen++;
+			return (await get(asyncA)) + 2;
+		});
+		const b2Step1 = Cell.derived(() => {
+			asyncB2.get();
+			return b2Gen;
+		});
+		const b2Step2 = Cell.derived(() => b2Step1.get());
+
+		expect(await asyncB1.get()).toBe(3);
+		expect(await asyncB2.get()).toBe(4);
+		const prevB2Gen = b2Step2.get();
+
+		let crossSwitch = false;
+		const crossComputations = [];
+		const crossSwitcher = Cell.derived(() => {
+			asyncB1.get();
+			if (!crossSwitch) return 'init';
+			const curGen = b2Step2.get();
+			const res = curGen > prevB2Gen ? 'consistent' : 'GLITCH';
+			crossComputations.push(res);
+			return res;
+		});
+		const crossListenerValues = [];
+		crossSwitcher.listen((v) => crossListenerValues.push(v));
+
+		crossSwitch = true;
+		src.set(3);
+		expect(await asyncB1.get()).toBe(4);
+		expect(await asyncB2.get()).toBe(5);
+		await tick();
+
+		expect(crossComputations).toEqual(['consistent']);
+		expect(crossListenerValues).toEqual(['consistent']);
+	});
 });
 
 describe('Scale, Limits & Stress', () => {
