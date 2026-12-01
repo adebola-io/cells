@@ -2034,7 +2034,12 @@ export class AsyncCell extends DerivedCell {
               }
             }
           }
-          const nextDepth = maxDepth + 1;
+          // Derive depth from the live dependency list: depths recorded at
+          // read time may be stale if a dependency got deeper mid-flight.
+          let nextDepth = 1;
+          for (let l = self._depsHead; l !== null; l = l.nextDep) {
+            if (l.dep._depth >= nextDepth) nextDepth = l.dep._depth + 1;
+          }
           if (nextDepth > this._depth) {
             this._depth = nextDepth;
             if (this._subsHead !== null) propagateDepthIncrease(self);
@@ -2143,6 +2148,14 @@ export class AsyncCell extends DerivedCell {
         waited = true;
         await this.#pendingPromise;
       }
+      const ownFlight = this._inFlight;
+      if (ownFlight !== null) {
+        waited = true;
+        try {
+          await ownFlight;
+        } catch {}
+        continue;
+      }
       if (
         (ACTIVE_ASYNC.size === 0 ||
           this._asyncSourceCount === 0 ||
@@ -2187,7 +2200,12 @@ export class AsyncCell extends DerivedCell {
    * @returns {Promise<T>} A promise that resolves to the current value.
    */
   peek() {
-    if (this.pending.peek()) return this.#waitForReady(null);
+    // A run that has resolved but not yet settled (_inFlight !== null) has
+    // not become the cell's settled value; wait for its settle handler so
+    // readers never see a value the cell may later discard.
+    if (this.pending.peek() || this._inFlight !== null) {
+      return this.#waitForReady(null);
+    }
     if (
       ACTIVE_ASYNC.size === 0 ||
       this._asyncSourceCount === 0 ||
