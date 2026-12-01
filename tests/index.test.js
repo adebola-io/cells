@@ -5243,4 +5243,428 @@ describe('Regressions', () => {
 		cell.set(1);
 		expect(callback).not.toHaveBeenCalled();
 	});
+
+	test('throwing derived + retrying failed async cell does not abort or wedge sibling cells', async () => {
+		const source = Cell.source(0);
+		const failingDerived = Cell.derived(() => {
+			const v = source.get();
+			if (v === 1) throw new Error('boom');
+			return v;
+		});
+		const asyncCell = Cell.derivedAsync(async (get) => {
+			const v = get(source);
+			if (v === 0) throw new Error('initial async fail');
+			return v * 10;
+		});
+		const sibling = Cell.derived(() => source.get() * 2);
+		const seen = [];
+		sibling.listen((v) => seen.push(v));
+
+		// Wait for initial async failure so retry hits Cell.batch(pending=true, error=null)
+		await tick();
+		expect(asyncCell.error.get()).toBeInstanceOf(Error);
+
+		expect(() => source.set(1)).toThrow(CellUpdateError);
+		expect(sibling.get()).toBe(2);
+		expect(seen).toEqual([2]);
+		expect(await asyncCell.get()).toBe(10);
+
+		for (const next of [2, 3, 4, 5]) {
+			source.set(next);
+			expect(sibling.get()).toBe(next * 2);
+		}
+		expect(seen).toEqual([2, 4, 6, 8, 10]);
+		expect(failingDerived.get()).toBe(5);
+	});
+
+	test('mid-bucket uncaught failure still clears scheduled flag on remaining siblings', () => {
+		const source = Cell.source(0);
+		// Returning a plain object with a throwing getter triggers an uncaught throw
+		// inside deepEqual during runUpdateCycle() while sibling is still in the same bucket.
+		const hostile = Cell.derived(() => {
+			const v = source.get();
+			if (v === 1) {
+				return {
+					get trap() {
+						throw new Error('deepEqual trap');
+					},
+				};
+			}
+			return { trap: v };
+		});
+		const sibling = Cell.derived(() => source.get() * 3);
+		const seen = [];
+		sibling.listen((v) => seen.push(v));
+
+		expect(() => source.set(1)).toThrow(CellUpdateError);
+
+		// Sibling must NOT remain stuck as scheduled on subsequent updates.
+		source.set(2);
+		source.set(3);
+		expect(hostile.get()).toEqual({ trap: 3 });
+		expect(sibling.get()).toBe(9);
+		expect(seen).toEqual([6, 9]);
+	});
+
+	test('depth growth with unchanged value propagates downstream without glitches or double fires', () => {
+		const a = Cell.source(0);
+		const toggle = Cell.source(false);
+		const d1 = Cell.derived(() => a.get());
+		const d2 = Cell.derived(() => d1.get());
+		const d3 = Cell.derived(() => d2.get());
+		// Initially mid has depth 1 (depends only on toggle); when toggle flips true,
+		// mid starts reading d3 (depth 3 -> mid becomes depth 4) while its value stays 0!
+		const mid = Cell.derived(() => (toggle.get() ? d3.get() : 0));
+
+		const observed = [];
+		const leaf = Cell.derived(() => {
+			const pair = `${a.get()}:${mid.get()}`;
+			observed.push(pair);
+			return pair;
+		});
+		const listened = [];
+		leaf.listen((v) => listened.push(v));
+
+		expect(leaf.get()).toBe('0:0');
+		toggle.set(true); // mid value stays 0, but mid's depth grew 1 -> 4!
+
+		observed.length = 0;
+		listened.length = 0;
+
+		a.set(1);
+		expect(leaf.get()).toBe('1:1');
+		// Must never see inconsistent '1:0' and must only fire listener once!
+		expect(observed).toEqual(['1:1']);
+		expect(listened).toEqual(['1:1']);
+	});
+
+	test('async callback always receives an AbortSignal regardless of arity', async () => {
+		let receivedSignal;
+		const cell = Cell.derivedAsync(async function () {
+			receivedSignal = arguments[1];
+			return 42;
+		});
+		expect(await cell.get()).toBe(42);
+		expect(receivedSignal).toBeInstanceOf(AbortSignal);
+	});
+
+	test('throwing listener on async cell reports error without crashing or leaking into unrelated set()', async () => {
+		const source = Cell.source(1);
+		const asyncCell = Cell.derivedAsync(async (get) => get(source) * 2);
+		await asyncCell.get();
+
+		const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const normalListener = vi.fn();
+
+		try {
+			asyncCell.listen(() => {
+				throw new Error('async listener failure');
+			});
+			asyncCell.listen(normalListener);
+
+			source.set(2);
+			await asyncCell.get();
+			await tick();
+
+			expect(normalListener).toHaveBeenCalledTimes(1);
+			expect(errorSpy).toHaveBeenCalledTimes(1);
+			expect(errorSpy.mock.calls[0][0]).toBeInstanceOf(CellUpdateError);
+
+			const unrelated = Cell.source(0);
+			unrelated.listen(() => {});
+			expect(() => unrelated.set(1)).not.toThrow();
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
+
+	test('objects with constructor: null do not throw in deepEqual', () => {
+		const cell = Cell.source({ constructor: null, a: 1 });
+		const cb = vi.fn();
+		cell.listen(cb);
+
+		expect(() => cell.set({ constructor: null, a: 2 })).not.toThrow();
+		expect(cb).toHaveBeenCalledTimes(1);
+		expect(cell.get()).toEqual({ constructor: null, a: 2 });
+	});
+
+	test('large diamond depth propagation keeps topological order and single evaluation', () => {
+		const a = Cell.source(0);
+		const toggle = Cell.source(false);
+		const deep1 = Cell.derived(() => a.get());
+		const deep2 = Cell.derived(() => deep1.get());
+		const deep3 = Cell.derived(() => deep2.get());
+		const mid = Cell.derived(() => (toggle.get() ? deep3.get() : 0));
+
+		// Build > 64 downstream nodes in a fanout + chain converging into a shared sink
+		const fanout = [];
+		for (let i = 0; i < 80; i++) {
+			fanout.push(Cell.derived(() => mid.get() + i));
+		}
+		let chain = mid;
+		for (let i = 0; i < 5; i++) {
+			const prev = chain;
+			chain = Cell.derived(() => prev.get() + 1);
+		}
+		// Sink depends on both a short path (mid) and the longer path (chain)
+		let sinkEvals = 0;
+		const sink = Cell.derived(() => {
+			sinkEvals++;
+			return mid.get() + chain.get() + fanout[79].get();
+		});
+		expect(sink.get()).toBe(0 + 5 + 79);
+
+		// Flip toggle: mid value stays 0, but mid's depth jumps from 1 to 4 across > 80 descendants
+		toggle.set(true);
+		sinkEvals = 0;
+
+		a.set(10);
+		expect(sink.get()).toBe(10 + 15 + 89);
+		expect(sinkEvals).toBe(1);
+	});
+
+	test('downstream throwing listener during async child update does not skip parent listeners or reject downstream get()', async () => {
+		const source = Cell.source(1);
+		const parent = Cell.derivedAsync(async (get) => {
+			const v = get(source);
+			await tick();
+			return v * 10;
+		});
+		const child = Cell.derivedAsync(async (get) => (await get(parent)) + 1);
+		const syncWatcher = Cell.derived(() => child.get());
+		const grandchild = Cell.derivedAsync(
+			async (get) => (await get(child)) + 100,
+		);
+
+		expect(await grandchild.get()).toBe(111);
+
+		const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const parentListener = vi.fn();
+
+		try {
+			parent.listen(parentListener);
+			syncWatcher.listen(() => {
+				throw new Error('downstream listener failure');
+			});
+
+			source.set(2);
+			const nextGrandchildValue = await grandchild.get();
+			await tick();
+
+			expect(nextGrandchildValue).toBe(121);
+			expect(parentListener).toHaveBeenCalledTimes(1);
+			expect(errorSpy).toHaveBeenCalledTimes(1);
+			expect(errorSpy.mock.calls[0][0]).toBeInstanceOf(CellUpdateError);
+		} finally {
+			errorSpy.mockRestore();
+			warnSpy.mockRestore();
+		}
+	});
+
+	test('hung async cell does not break clean-epoch caching or stale-check updates in unrelated async chains', async () => {
+		const ctx = Cell.context();
+		try {
+			const hung = Cell.runWithContext(ctx, () =>
+				Cell.derivedAsync(() => new Promise(() => {})),
+			);
+			expect(hung.pending.peek()).toBe(true);
+
+			const source = Cell.source(1);
+			let cur = Cell.derivedAsync(async (get) => get(source) + 1);
+			for (let i = 1; i < 200; i++) {
+				const prev = cur;
+				cur = Cell.derivedAsync(async (get) => (await get(prev)) + 1);
+			}
+
+			expect(await cur.get()).toBe(201);
+			// Warm clean epoch then verify synchronous return of wvalue
+			expect(await cur.get()).toBe(201);
+			expect(cur.peek()).toBe(cur.wvalue);
+
+			// Updating source while `hung` is still pending must still invalidate clean epoch and propagate
+			source.set(10);
+			expect(await cur.get()).toBe(210);
+			expect(cur.peek()).toBe(cur.wvalue);
+
+			// Dynamic attachment to an async cell that was previously clean and restarted while unsubscribed
+			const dynSrc = Cell.source(1);
+			const dynParent = Cell.derivedAsync(async (get) => {
+				const v = get(dynSrc);
+				await tick();
+				return v * 5;
+			});
+			expect(await dynParent.get()).toBe(5);
+			expect(dynParent.peek()).toBe(dynParent.wvalue);
+
+			dynSrc.set(4);
+			const dynChild = Cell.derivedAsync(
+				async (get) => (await get(dynParent)) + 1,
+			);
+			expect(await dynChild.get()).toBe(21);
+		} finally {
+			ctx.destroy();
+		}
+	});
+});
+
+describe('Scale, Limits & Stress', () => {
+	test('propagates through a 50,000-deep synchronous derived chain', () => {
+		const root = Cell.source(1);
+		let cur = root;
+		for (let i = 0; i < 50_000; i++) {
+			const prev = cur;
+			cur = Cell.derived(() => prev.get() + 1);
+		}
+		expect(cur.get()).toBe(50_001);
+		root.set(10);
+		expect(cur.get()).toBe(50_010);
+	});
+
+	test('handles sparse depth jumps and reverse skip-connected graphs glitch-free', () => {
+		const a = Cell.source(0);
+		const b = Cell.source(1);
+		const chain = [];
+		let cur = b;
+		for (let i = 0; i < 2_000; i++) {
+			const prev = cur;
+			cur = Cell.derived(() => prev.get() + 1);
+			chain.push(cur);
+		}
+		// Attach high-depth sinks to `a` in reverse order
+		let evals = 0;
+		const leaf = Cell.derived(() => {
+			evals++;
+			return a.get() + chain[chain.length - 1].get();
+		});
+		expect(leaf.get()).toBe(2001);
+		evals = 0;
+
+		a.set(5);
+		expect(leaf.get()).toBe(2006);
+		expect(evals).toBe(1);
+
+		Cell.batch(() => {
+			a.set(10);
+			b.set(100);
+		});
+		expect(leaf.get()).toBe(2110);
+		expect(evals).toBe(2);
+	});
+
+	test('deepEqual handles 20,000-deep nested objects without stack overflow', () => {
+		const makeNested = (depth, leaf) => {
+			let obj = { leaf };
+			for (let i = 0; i < depth; i++) {
+				obj = { next: obj };
+			}
+			return obj;
+		};
+		const cell = Cell.source(makeNested(20_000, 1));
+		const cb = vi.fn();
+		cell.listen(cb);
+
+		cell.set(makeNested(20_000, 1));
+		expect(cb).not.toHaveBeenCalled();
+
+		cell.set(makeNested(20_000, 2));
+		expect(cb).toHaveBeenCalledTimes(1);
+	});
+
+	test('handles 10,000 mixed-priority listeners, clear, re-add, and context destroy', () => {
+		const cell = Cell.source(0);
+		const ctx = Cell.context();
+		const order = [];
+
+		Cell.runWithContext(ctx, () => {
+			for (let i = 0; i < 10_000; i++) {
+				const p = i % 5;
+				cell.listen(
+					() => {
+						if (order.length < 10) order.push(p);
+					},
+					{ priority: p },
+				);
+			}
+		});
+
+		cell.set(1);
+		expect(order).toEqual([4, 4, 4, 4, 4, 4, 4, 4, 4, 4]);
+
+		ctx.destroy();
+
+		// Re-adding mixed-priority listeners after full clear must still preserve order
+		const afterOrder = [];
+		cell.listen(() => afterOrder.push('low'), { priority: 1 });
+		cell.listen(() => afterOrder.push('high'), { priority: 10 });
+		cell.listen(() => afterOrder.push('mid'), { priority: 5 });
+		cell.set(2);
+		expect(afterOrder).toEqual(['high', 'mid', 'low']);
+	});
+
+	test('propagates through a 5,000-deep async derived chain without stack overflow', async () => {
+		const root = Cell.source(0);
+		let cur = Cell.derivedAsync(async (get) => get(root) + 1);
+		for (let i = 1; i < 5_000; i++) {
+			const prev = cur;
+			cur = Cell.derivedAsync(async (get) => (await get(prev)) + 1);
+		}
+		expect(await cur.get()).toBe(5_000);
+
+		root.set(7);
+		expect(await cur.get()).toBe(5_007);
+	});
+
+	test('disposing an upstream async cell preserves sibling dependencies on downstream async cell', async () => {
+		const ctx = Cell.context();
+		const live = Cell.source(10);
+		let doomed;
+		Cell.runWithContext(ctx, () => {
+			doomed = Cell.derivedAsync(async () => 1);
+		});
+		const downstream = Cell.derivedAsync(async (get) => {
+			return (await get(doomed)) + get(live);
+		});
+		expect(await downstream.get()).toBe(11);
+
+		ctx.destroy();
+		live.set(20);
+		expect(await downstream.get()).toBe(21);
+	});
+
+	test('nested derived creation reading overlapping sources stays deduplicated', () => {
+		const a = Cell.source(1);
+		const b = Cell.source(2);
+		let inner;
+		const outer = Cell.derived(() => {
+			const x = a.get();
+			inner = Cell.derived(() => a.get() * 10);
+			const y = b.get();
+			const z = a.get();
+			return x + inner.get() + y + z;
+		});
+		expect(outer.get()).toBe(14);
+		expect(outer.sources.size).toBe(3);
+		a.set(2);
+		expect(outer.get()).toBe(26);
+	});
+
+	test('dynamic depth increase during batch converges consistently', () => {
+		const flag = Cell.source(false);
+		const a = Cell.source(1);
+		const b = Cell.source(2);
+		const x = Cell.derived(() => b.get() + 1);
+		const y = Cell.derived(() => x.get() + 1);
+		const c = Cell.derived(() => (flag.get() ? y.get() : a.get()));
+		const d = Cell.derived(() => c.get() * 10);
+
+		expect(d.get()).toBe(10);
+		Cell.batch(() => {
+			flag.set(true);
+			b.set(10);
+		});
+		expect(y.get()).toBe(12);
+		expect(c.get()).toBe(12);
+		expect(d.get()).toBe(120);
+	});
 });
