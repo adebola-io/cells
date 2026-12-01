@@ -325,7 +325,6 @@ Options for `listen()` and `runAndListen()`:
 |--------|------|-------------|
 | `once` | `boolean` | Remove the listener after it fires once. |
 | `signal` | `AbortSignal` | Automatically remove listener when signal aborts. |
-| `weak` | `boolean` | Use a weak reference (listener may be garbage collected). |
 | `priority` | `number` | Execution order (higher runs first, default: 0). |
 
 ### Cell Options
