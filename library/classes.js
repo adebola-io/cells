@@ -1,4 +1,13 @@
 /**
+ * @import {
+ *   InternalAsync,
+ *   InternalCell,
+ *   InternalDepLink,
+ *   InternalDerived,
+ * } from '../types/internal.d.ts'
+ */
+
+/**
  * @template T
  * @typedef {(track: <T>(cell: Cell<T>) => T) => T} ComputedFn
  */
@@ -88,14 +97,14 @@ function queueBatchedEffect(fn, value) {
 }
 
 // Scalar tracking state for synchronous DerivedCell evaluation (zero allocation)
-/** @type {import('../types/internal.d.ts').InternalDerived | null} */
+/** @type {InternalDerived | null} */
 let activeDerived = null;
 let activeMaxDepth = 0;
 let activeRunVersion = 0;
 let trackRunCounter = 0;
-/** @type {import('../types/internal.d.ts').InternalDepLink | null} */
+/** @type {InternalDepLink | null} */
 let activeDepCursor = null;
-/** @type {import('../types/internal.d.ts').InternalDepLink | null} */
+/** @type {InternalDepLink | null} */
 let activeLastMatched = null;
 
 const GlobalTrackingContext = {};
@@ -106,129 +115,34 @@ const CONTEXT_STACK = [GlobalTrackingContext];
 
 let IS_UPDATING = false;
 
-// --- Active Async Tracking (O(log N) min-depth heap + epoch memoization) ---
-let ACTIVE_ASYNC_COUNT = 0;
+// --- Active Async Tracking ---
+/** @type {Set<InternalAsync>} */
+const ACTIVE_ASYNC = new Set();
 let MIN_ACTIVE_ASYNC_DEPTH = 0x7fffffff;
 let ASYNC_START_EPOCH = 0;
-/** @type {Map<number, number>} */
-const ASYNC_DEPTH_COUNTS = new Map();
-let ASYNC_DEPTH_HEAP = new Int32Array(64);
-let asyncHeapSize = 0;
 
-/**
- * @param {number} depth
- */
-function asyncHeapPush(depth) {
-  let idx = asyncHeapSize;
-  if (idx === ASYNC_DEPTH_HEAP.length) {
-    const next = new Int32Array(idx << 1);
-    next.set(ASYNC_DEPTH_HEAP);
-    ASYNC_DEPTH_HEAP = next;
-  }
-  asyncHeapSize = idx + 1;
-  while (idx > 0) {
-    const parent = (idx - 1) >>> 1;
-    const parentVal = ASYNC_DEPTH_HEAP[parent];
-    if (parentVal <= depth) break;
-    ASYNC_DEPTH_HEAP[idx] = parentVal;
-    idx = parent;
-  }
-  ASYNC_DEPTH_HEAP[idx] = depth;
-}
-
-function asyncHeapPop() {
-  const lastIdx = --asyncHeapSize;
-  if (lastIdx > 0) {
-    const last = ASYNC_DEPTH_HEAP[lastIdx];
-    let idx = 0;
-    const half = lastIdx >>> 1;
-    while (idx < half) {
-      let child = (idx << 1) + 1;
-      let childVal = ASYNC_DEPTH_HEAP[child];
-      const right = child + 1;
-      if (right < lastIdx && ASYNC_DEPTH_HEAP[right] < childVal) {
-        child = right;
-        childVal = ASYNC_DEPTH_HEAP[right];
-      }
-      if (last <= childVal) break;
-      ASYNC_DEPTH_HEAP[idx] = childVal;
-      idx = child;
-    }
-    ASYNC_DEPTH_HEAP[idx] = last;
-  }
-}
-
-function refreshMinActiveAsyncDepth() {
-  while (asyncHeapSize > 0 && !ASYNC_DEPTH_COUNTS.has(ASYNC_DEPTH_HEAP[0])) {
-    asyncHeapPop();
-  }
-  MIN_ACTIVE_ASYNC_DEPTH =
-    asyncHeapSize > 0 ? ASYNC_DEPTH_HEAP[0] : 0x7fffffff;
-}
-
-/**
- * @param {import('../types/internal.d.ts').InternalAsync} cell
- */
+/** @param {InternalAsync} cell */
 function markAsyncActive(cell) {
   cell._cleanEpoch = -1;
   if (cell._subsHead !== null) ASYNC_START_EPOCH++;
-  if (cell._activeDepth !== -1) return;
-  const d = cell._depth;
-  cell._activeDepth = d;
-  ACTIVE_ASYNC_COUNT++;
-  const prev = ASYNC_DEPTH_COUNTS.get(d);
-  if (prev === undefined) {
-    ASYNC_DEPTH_COUNTS.set(d, 1);
-    asyncHeapPush(d);
-    if (d < MIN_ACTIVE_ASYNC_DEPTH) MIN_ACTIVE_ASYNC_DEPTH = d;
-  } else {
-    ASYNC_DEPTH_COUNTS.set(d, prev + 1);
+  ACTIVE_ASYNC.add(cell);
+  if (cell._depth < MIN_ACTIVE_ASYNC_DEPTH) {
+    MIN_ACTIVE_ASYNC_DEPTH = cell._depth;
   }
 }
 
-/**
- * Updates the tracked active depth if an already-active AsyncCell increases its depth.
- * @param {import('../types/internal.d.ts').InternalAsync} cell
- * @param {number} newDepth
- */
-function updateActiveAsyncDepth(cell, newDepth) {
-  const oldDepth = cell._activeDepth;
-  if (oldDepth === -1 || oldDepth === newDepth) return;
-  cell._activeDepth = newDepth;
-  const oldCount = ASYNC_DEPTH_COUNTS.get(oldDepth);
-  if (oldCount !== undefined) {
-    if (oldCount <= 1) ASYNC_DEPTH_COUNTS.delete(oldDepth);
-    else ASYNC_DEPTH_COUNTS.set(oldDepth, oldCount - 1);
-  }
-  const newCount = ASYNC_DEPTH_COUNTS.get(newDepth);
-  if (newCount === undefined) {
-    ASYNC_DEPTH_COUNTS.set(newDepth, 1);
-    asyncHeapPush(newDepth);
-  } else {
-    ASYNC_DEPTH_COUNTS.set(newDepth, newCount + 1);
-  }
-  refreshMinActiveAsyncDepth();
-}
-
-/**
- * @param {import('../types/internal.d.ts').InternalAsync} cell
- */
+/** @param {InternalAsync} cell */
 function markAsyncInactive(cell) {
-  const d = cell._activeDepth;
-  if (d === -1) return;
-  cell._activeDepth = -1;
-  ACTIVE_ASYNC_COUNT--;
-  const count = ASYNC_DEPTH_COUNTS.get(d);
-  if (count !== undefined) {
-    if (count <= 1) {
-      ASYNC_DEPTH_COUNTS.delete(d);
-      if (d === MIN_ACTIVE_ASYNC_DEPTH) refreshMinActiveAsyncDepth();
-    } else {
-      ASYNC_DEPTH_COUNTS.set(d, count - 1);
-    }
-  } else if (ACTIVE_ASYNC_COUNT === 0) {
-    asyncHeapSize = 0;
+  if (!ACTIVE_ASYNC.delete(cell)) return;
+  if (ACTIVE_ASYNC.size === 0) {
     MIN_ACTIVE_ASYNC_DEPTH = 0x7fffffff;
+  } else if (
+    cell._depth <= MIN_ACTIVE_ASYNC_DEPTH &&
+    ACTIVE_ASYNC.size <= 16
+  ) {
+    let min = 0x7fffffff;
+    for (const c of ACTIVE_ASYNC) if (c._depth < min) min = c._depth;
+    MIN_ACTIVE_ASYNC_DEPTH = min;
   }
 }
 
@@ -237,32 +151,28 @@ const cellErrors = [];
 
 // --- Depth-Bucketed Active-Min-Heap Scheduler ---
 const DENSE_DEPTH_LIMIT = 65536;
-/** @type {Array<import('../types/internal.d.ts').InternalCell | null>} */
+/** @type {Array<InternalCell | null>} */
 let BUCKET_HEADS = new Array(64).fill(null);
-/** @type {Array<import('../types/internal.d.ts').InternalCell | null>} */
+/** @type {Array<InternalCell | null>} */
 let BUCKET_TAILS = new Array(64).fill(null);
 let denseBucketCap = 64;
 
-/** @type {Map<number, { head: import('../types/internal.d.ts').InternalCell, tail: import('../types/internal.d.ts').InternalCell }> | null} */
+/** @type {Map<number, { head: InternalCell, tail: InternalCell }> | null} */
 let SPARSE_BUCKETS = null;
 
 let HEAP = new Int32Array(256);
 let heapSize = 0;
 
-/** @type {Array<import('../types/internal.d.ts').InternalCell | null>} */
+/** @type {Array<InternalCell | null>} */
 const NOTIFY_BUFFER = [];
 let notifyLen = 0;
 
 // Reusable buffers for wave reachability marking (Push-Mark + Pull-on-Dirty)
-/** @type {Array<import('../types/internal.d.ts').InternalCell | null>} */
+/** @type {Array<InternalCell | null>} */
 const MARKED_CELLS = [];
 let markedLen = 0;
-/** @type {Array<import('../types/internal.d.ts').InternalCell | null>} */
+/** @type {Array<InternalCell | null>} */
 const MARK_STACK = [];
-
-/** @type {Array<Effect<any> | null>} */
-const EFFECT_SNAPSHOT = [];
-let EFFECT_SNAPSHOT_TOP = 0;
 
 /**
  * @param {number} depth
@@ -313,29 +223,25 @@ function heapPop() {
 }
 
 /**
- * @param {import('../types/internal.d.ts').InternalCell} cell
+ * @param {InternalCell} cell
  * @param {number} depth
  */
 function enqueueCell(cell, depth) {
   cell._qNext = null;
   if (depth < DENSE_DEPTH_LIMIT) {
     if (depth >= denseBucketCap) {
-      let nextCap = denseBucketCap;
+      const oldCap = denseBucketCap;
+      let nextCap = oldCap;
       while (nextCap <= depth) nextCap <<= 1;
       if (nextCap > DENSE_DEPTH_LIMIT) nextCap = DENSE_DEPTH_LIMIT;
-      const oldCap = denseBucketCap;
-      BUCKET_HEADS.length = nextCap;
-      BUCKET_TAILS.length = nextCap;
-      for (let i = oldCap; i < nextCap; i++) {
-        BUCKET_HEADS[i] = null;
-        BUCKET_TAILS[i] = null;
-      }
+      BUCKET_HEADS.length = BUCKET_TAILS.length = nextCap;
+      BUCKET_HEADS.fill(null, oldCap);
+      BUCKET_TAILS.fill(null, oldCap);
       denseBucketCap = nextCap;
     }
     const tail = BUCKET_TAILS[depth];
     if (tail === null) {
-      BUCKET_HEADS[depth] = cell;
-      BUCKET_TAILS[depth] = cell;
+      BUCKET_HEADS[depth] = BUCKET_TAILS[depth] = cell;
       heapPush(depth);
     } else {
       tail._qNext = cell;
@@ -356,28 +262,23 @@ function enqueueCell(cell, depth) {
 
 /**
  * @param {number} depth
- * @returns {import('../types/internal.d.ts').InternalCell | null}
+ * @returns {InternalCell | null}
  */
 function takeBucket(depth) {
   if (depth < DENSE_DEPTH_LIMIT) {
     const head = BUCKET_HEADS[depth];
-    BUCKET_HEADS[depth] = null;
-    BUCKET_TAILS[depth] = null;
+    BUCKET_HEADS[depth] = BUCKET_TAILS[depth] = null;
     return head;
   }
-  if (SPARSE_BUCKETS === null) return null;
-  const bucket = SPARSE_BUCKETS.get(depth);
+  const bucket = SPARSE_BUCKETS?.get(depth);
   if (bucket === undefined) return null;
-  SPARSE_BUCKETS.delete(depth);
+  /** @type {Map<number, any>} */ (SPARSE_BUCKETS).delete(depth);
   return bucket.head;
 }
 
-/** @type {import('../types/internal.d.ts').InternalCell | null} */
+/** @type {InternalCell | null} */
 let activeBucketNext = null;
 
-/**
- * Clears all `FLAG_MAYBE_DIRTY | FLAG_DIRTY` marks from the current wave.
- */
 function clearMarkedCells() {
   const len = markedLen;
   if (len === 0) return;
@@ -385,23 +286,28 @@ function clearMarkedCells() {
   for (let i = 0; i < len; i++) {
     const cell = MARKED_CELLS[i];
     MARKED_CELLS[i] = null;
-    if (cell !== null) {
-      cell._flags &= ~(FLAG_MAYBE_DIRTY | FLAG_DIRTY);
-    }
+    if (cell !== null) cell._flags &= ~(FLAG_MAYBE_DIRTY | FLAG_DIRTY);
+  }
+}
+
+/** @param {InternalCell} sub */
+function markAndSchedule(sub) {
+  const flags = sub._flags;
+  sub._flags = flags | FLAG_MAYBE_DIRTY | FLAG_DIRTY;
+  if ((flags & FLAG_SCHEDULED) === 0) {
+    sub._flags |= FLAG_SCHEDULED;
+    enqueueCell(sub, sub._depth);
   }
 }
 
 /**
- * Iteratively marks transitive downstream cells reachable synchronously in the
- * current wave with `FLAG_MAYBE_DIRTY`. Does not cross `Async -> Async` edges
- * because starting an async cell does not synchronously trigger downstream async cells.
+ * Marks transitive downstream cells reachable synchronously in this wave
+ * with `FLAG_MAYBE_DIRTY` (stopping at `Async -> Async` edges).
  * @param {number} markTop
  */
 function markDownstreamFromStack(markTop) {
   while (markTop > 0) {
-    const cur = /** @type {import('../types/internal.d.ts').InternalCell} */ (
-      MARK_STACK[--markTop]
-    );
+    const cur = /** @type {InternalCell} */ (MARK_STACK[--markTop]);
     MARK_STACK[markTop] = null;
     const curIsAsync = (cur._flags & FLAG_ASYNC_DERIVED) !== 0;
     for (let link = cur._subsHead; link !== null; link = link.nextSub) {
@@ -411,56 +317,53 @@ function markDownstreamFromStack(markTop) {
       if (curIsAsync && (subFlags & FLAG_ASYNC_DERIVED) !== 0) continue;
       sub._flags = subFlags | FLAG_MAYBE_DIRTY;
       MARKED_CELLS[markedLen++] = sub;
-      if (sub._subsHead !== null) {
-        MARK_STACK[markTop++] = sub;
-      }
+      if (sub._subsHead !== null) MARK_STACK[markTop++] = sub;
     }
   }
 }
 
 /**
- * Marks direct dependents of a changed source as `FLAG_DIRTY | FLAG_MAYBE_DIRTY`
- * (enqueuing them) and iteratively marks transitive downstream dependents as
- * `FLAG_MAYBE_DIRTY` so dynamic branch switches can pull stale targets on demand.
- * @param {import('../types/internal.d.ts').InternalCell} source
+ * Schedules direct subscribers of `source` and marks transitive downstream cells.
+ * @param {InternalCell} source
+ * @param {boolean} [skipAsync]
  */
-function scheduleFromSource(source) {
+function scheduleSubscribers(source, skipAsync = false) {
   let markTop = 0;
   for (let link = source._subsHead; link !== null; link = link.nextSub) {
     const sub = link.sub;
     const subFlags = sub._flags;
+    if (skipAsync && (subFlags & FLAG_ASYNC_DERIVED) !== 0) continue;
     if ((subFlags & FLAG_MAYBE_DIRTY) === 0 && sub._subsHead !== null) {
       MARK_STACK[markTop++] = sub;
     }
-    sub._flags = subFlags | FLAG_MAYBE_DIRTY | FLAG_DIRTY;
-    if ((subFlags & FLAG_SCHEDULED) === 0) {
-      sub._flags |= FLAG_SCHEDULED;
-      enqueueCell(sub, sub._depth);
-    }
+    markAndSchedule(sub);
   }
   if (markTop > 0) markDownstreamFromStack(markTop);
 }
 
+/** @param {InternalCell} cell */
+function queueNotify(cell) {
+  if ((cell._flags & (FLAG_HAS_EFFECTS | FLAG_NOTIFY)) === FLAG_HAS_EFFECTS) {
+    cell._flags |= FLAG_NOTIFY;
+    NOTIFY_BUFFER[notifyLen++] = cell;
+  }
+}
+
+/** @param {InternalCell | null} cell */
+function clearBucketChain(cell) {
+  while (cell !== null) {
+    const next = cell._qNext;
+    cell._qNext = null;
+    cell._flags &= ~(FLAG_SCHEDULED | FLAG_MAYBE_DIRTY | FLAG_DIRTY);
+    cell = next;
+  }
+}
+
 function resetSchedulerOnError() {
   MARK_STACK.length = 0;
-  let rem = activeBucketNext;
+  clearBucketChain(activeBucketNext);
   activeBucketNext = null;
-  while (rem !== null) {
-    const next = rem._qNext;
-    rem._qNext = null;
-    rem._flags &= ~(FLAG_SCHEDULED | FLAG_MAYBE_DIRTY | FLAG_DIRTY);
-    rem = next;
-  }
-  while (heapSize > 0) {
-    const depth = heapPop();
-    let cell = takeBucket(depth);
-    while (cell !== null) {
-      const next = cell._qNext;
-      cell._qNext = null;
-      cell._flags &= ~(FLAG_SCHEDULED | FLAG_MAYBE_DIRTY | FLAG_DIRTY);
-      cell = next;
-    }
-  }
+  while (heapSize > 0) clearBucketChain(takeBucket(heapPop()));
   clearMarkedCells();
   for (let i = 0; i < notifyLen; i++) {
     const cell = NOTIFY_BUFFER[i];
@@ -480,39 +383,28 @@ function triggerUpdate() {
   } finally {
     IS_UPDATING = false;
   }
-  if (cellErrors.length > 0) throwAnyErrors();
+  if (cellErrors.length > 0) throwErrorsSince(0);
 }
 
 /**
  * Propagates an increased `_depth` downstream via BFS so `sub._depth > dep._depth`
  * always holds along every path, even when a cell's value did not change on a
  * dependency switch.
- * @param {import('../types/internal.d.ts').InternalCell} root
+ * @param {InternalCell} root
  */
 function propagateDepthIncrease(root) {
-  /** @type {Array<import('../types/internal.d.ts').InternalCell | null>} */
+  /** @type {Array<InternalCell | null>} */
   const queue = [root];
   let head = 0;
-
   while (head < queue.length) {
-    const cur = /** @type {import('../types/internal.d.ts').InternalCell} */ (
-      queue[head]
-    );
+    const cur = /** @type {InternalCell} */ (queue[head]);
     queue[head++] = null;
     const minChildDepth = cur._depth + 1;
     for (let link = cur._subsHead; link !== null; link = link.nextSub) {
       const sub = link.sub;
       if (sub._depth < minChildDepth) {
         sub._depth = minChildDepth;
-        if ((sub._flags & FLAG_ASYNC) !== 0) {
-          updateActiveAsyncDepth(
-            /** @type {import('../types/internal.d.ts').InternalAsync} */ (sub),
-            minChildDepth,
-          );
-        }
-        if (sub._subsHead !== null) {
-          queue.push(sub);
-        }
+        if (sub._subsHead !== null) queue.push(sub);
       }
     }
   }
@@ -520,115 +412,67 @@ function propagateDepthIncrease(root) {
 
 /**
  * Evaluates a sync DerivedCell and updates `wvalue` if changed.
- * Single source of truth used by `runUpdateCycle`, `evaluateDerivedInWave`,
- * and `dispatchSourceChange`.
- * @param {import('../types/internal.d.ts').InternalDerived} derived
+ * @param {InternalDerived} derived
  * @returns {boolean}
  */
 function recomputeDerived(derived) {
   derived._flags &= ~(FLAG_MAYBE_DIRTY | FLAG_DIRTY);
   const newValue = derived._evaluate();
-  const oldValue = derived.wvalue;
-  if (valuesEqual(oldValue, newValue)) return false;
+  if (valuesEqual(derived.wvalue, newValue)) return false;
   derived.wvalue = newValue;
   return true;
 }
 
 /**
- * Evaluates a single synchronous DerivedCell during an active update wave,
- * updating its value, queuing its effects if changed, and marking/scheduling
- * its direct dependents.
- * @param {import('../types/internal.d.ts').InternalDerived} derived
+ * Evaluates a single synchronous DerivedCell during an active update wave.
+ * @param {InternalDerived} derived
  * @returns {boolean}
  */
 function evaluateDerivedInWave(derived) {
   if (!recomputeDerived(derived)) return false;
-
-  if (
-    (derived._flags & (FLAG_HAS_EFFECTS | FLAG_NOTIFY)) ===
-    FLAG_HAS_EFFECTS
-  ) {
-    derived._flags |= FLAG_NOTIFY;
-    NOTIFY_BUFFER[notifyLen++] = derived;
-  }
+  queueNotify(derived);
   for (let link = derived._subsHead; link !== null; link = link.nextSub) {
-    const sub = link.sub;
-    const subFlags = sub._flags;
-    sub._flags = subFlags | FLAG_MAYBE_DIRTY | FLAG_DIRTY;
-    if ((subFlags & FLAG_SCHEDULED) === 0) {
-      sub._flags |= FLAG_SCHEDULED;
-      enqueueCell(sub, sub._depth);
-    }
+    markAndSchedule(link.sub);
   }
   return true;
 }
 
 /**
  * Evaluates a dirty AsyncDerivedCell during an active update wave, isolating
- * synchronous `activeDerived` tracking state, then schedules its direct
- * non-async subscribers and marks their transitive downstream dependents
- * `FLAG_MAYBE_DIRTY` so dynamic branch switches cannot read stale values.
- * @param {import('../types/internal.d.ts').InternalDerived} asyncCell
+ * synchronous tracking state, then schedules direct non-async subscribers.
+ * @param {InternalDerived} asyncCell
  */
 function evaluateAsyncDerivedInWave(asyncCell) {
   asyncCell._flags &= ~(FLAG_MAYBE_DIRTY | FLAG_DIRTY);
-
   const prevDerived = activeDerived;
-  const prevMaxDepth = activeMaxDepth;
-  const prevRunVersion = activeRunVersion;
-  const prevDepCursor = activeDepCursor;
-  const prevLastMatched = activeLastMatched;
   activeDerived = null;
   try {
     asyncCell.computedFn();
   } finally {
     activeDerived = prevDerived;
-    activeMaxDepth = prevMaxDepth;
-    activeRunVersion = prevRunVersion;
-    activeDepCursor = prevDepCursor;
-    activeLastMatched = prevLastMatched;
   }
-
-  let markTop = 0;
-  for (let link = asyncCell._subsHead; link !== null; link = link.nextSub) {
-    const sub = link.sub;
-    const subFlags = sub._flags;
-    if ((subFlags & FLAG_ASYNC_DERIVED) !== 0) continue;
-    if ((subFlags & FLAG_MAYBE_DIRTY) === 0 && sub._subsHead !== null) {
-      MARK_STACK[markTop++] = sub;
-    }
-    sub._flags = subFlags | FLAG_MAYBE_DIRTY | FLAG_DIRTY;
-    if ((subFlags & FLAG_SCHEDULED) === 0) {
-      sub._flags |= FLAG_SCHEDULED;
-      enqueueCell(sub, sub._depth);
-    }
-  }
-  if (markTop > 0) markDownstreamFromStack(markTop);
+  if (asyncCell._subsHead !== null) scheduleSubscribers(asyncCell, true);
 }
 
 /**
  * Iteratively resolves a `FLAG_MAYBE_DIRTY` DerivedCell (or AsyncDerivedCell)
- * and its dirty upstream ancestors on demand when a dynamic branch switch reads
- * it before its depth bucket runs. Zero JS call-stack recursion over arbitrary
- * chain depths.
- * @param {import('../types/internal.d.ts').InternalCell} target
+ * and its dirty upstream ancestors on demand without call-stack recursion.
+ * @param {InternalCell} target
  */
 function pullDirty(target) {
-  if ((target._flags & FLAG_MAYBE_DIRTY) === 0) return;
-  if ((target._flags & FLAG_DERIVED) === 0) return;
-  if ((target._flags & (FLAG_ASYNC | FLAG_ASYNC_DERIVED)) === FLAG_ASYNC) {
+  const tf = target._flags;
+  if (
+    (tf & (FLAG_MAYBE_DIRTY | FLAG_DERIVED)) !== (FLAG_MAYBE_DIRTY | FLAG_DERIVED) ||
+    (tf & (FLAG_ASYNC | FLAG_ASYNC_DERIVED)) === FLAG_ASYNC
+  ) {
     return;
   }
 
-  /** @type {import('../types/internal.d.ts').InternalDerived[]} */
-  const nodeStack = [
-    /** @type {import('../types/internal.d.ts').InternalDerived} */ (target),
-  ];
-  /** @type {Array<import('../types/internal.d.ts').InternalDepLink | null>} */
-  const edgeStack = [
-    /** @type {import('../types/internal.d.ts').InternalDerived} */ (target)
-      ._depsHead,
-  ];
+  const root = /** @type {InternalDerived} */ (target);
+  /** @type {InternalDerived[]} */
+  const nodeStack = [root];
+  /** @type {Array<InternalDepLink | null>} */
+  const edgeStack = [root._depsHead];
 
   while (nodeStack.length > 0) {
     const top = nodeStack.length - 1;
@@ -637,40 +481,27 @@ function pullDirty(target) {
     while (link !== null) {
       const dep = link.dep;
       link = link.nextDep;
-      const depFlags = dep._flags;
+      const df = dep._flags;
       if (
-        (depFlags & (FLAG_MAYBE_DIRTY | FLAG_DERIVED)) ===
-          (FLAG_MAYBE_DIRTY | FLAG_DERIVED) &&
-        (depFlags & (FLAG_ASYNC | FLAG_ASYNC_DERIVED)) !== FLAG_ASYNC
+        (df & (FLAG_MAYBE_DIRTY | FLAG_DERIVED)) === (FLAG_MAYBE_DIRTY | FLAG_DERIVED) &&
+        (df & (FLAG_ASYNC | FLAG_ASYNC_DERIVED)) !== FLAG_ASYNC
       ) {
         edgeStack[top] = link;
-        const derivedDep =
-          /** @type {import('../types/internal.d.ts').InternalDerived} */ (dep);
-        nodeStack.push(derivedDep);
-        edgeStack.push(derivedDep._depsHead);
+        const d = /** @type {InternalDerived} */ (dep);
+        nodeStack.push(d);
+        edgeStack.push(d._depsHead);
         pushed = true;
         break;
       }
     }
     if (!pushed) {
-      const node =
-        /** @type {import('../types/internal.d.ts').InternalDerived} */ (
-          nodeStack.pop()
-        );
+      const node = /** @type {InternalDerived} */ (nodeStack.pop());
       edgeStack.pop();
       const flags = node._flags;
       if ((flags & FLAG_MAYBE_DIRTY) === 0) continue;
-      if ((flags & FLAG_ASYNC_DERIVED) !== 0) {
-        if ((flags & FLAG_DIRTY) !== 0) {
-          evaluateAsyncDerivedInWave(node);
-        } else {
-          node._flags = flags & ~FLAG_MAYBE_DIRTY;
-        }
-      } else if ((flags & FLAG_DIRTY) !== 0) {
-        evaluateDerivedInWave(node);
-      } else {
-        node._flags = flags & ~FLAG_MAYBE_DIRTY;
-      }
+      if ((flags & FLAG_DIRTY) === 0) node._flags = flags & ~FLAG_MAYBE_DIRTY;
+      else if ((flags & FLAG_ASYNC_DERIVED) !== 0) evaluateAsyncDerivedInWave(node);
+      else evaluateDerivedInWave(node);
     }
   }
 }
@@ -688,8 +519,6 @@ function runUpdateCycle() {
         cell._flags = flags;
 
         if ((flags & FLAG_DERIVED) !== 0) {
-          // If an earlier cell in this wave increased this cell's depth,
-          // re-queue it at its new depth so it runs strictly after its sources.
           if (cell._depth > depth) {
             if ((flags & FLAG_DIRTY) !== 0) {
               cell._flags = flags | FLAG_SCHEDULED;
@@ -698,43 +527,26 @@ function runUpdateCycle() {
             cell = next;
             continue;
           }
-
-          // Skip if already resolved earlier via pullDirty()
           if ((flags & FLAG_DIRTY) === 0) {
             cell = next;
             continue;
           }
-
           if ((flags & FLAG_ASYNC_DERIVED) !== 0) {
-            evaluateAsyncDerivedInWave(
-              /** @type {import('../types/internal.d.ts').InternalDerived} */ (
-                cell
-              ),
-            );
+            evaluateAsyncDerivedInWave(/** @type {InternalDerived} */ (cell));
             cell = next;
             continue;
           }
 
-          const derived =
-            /** @type {import('../types/internal.d.ts').InternalDerived} */ (
-              cell
-            );
+          const derived = /** @type {InternalDerived} */ (cell);
           if (!recomputeDerived(derived)) {
             cell = next;
             continue;
           }
-
-          if (
-            (derived._flags & (FLAG_HAS_EFFECTS | FLAG_NOTIFY)) ===
-            FLAG_HAS_EFFECTS
-          ) {
-            derived._flags |= FLAG_NOTIFY;
-            NOTIFY_BUFFER[notifyLen++] = derived;
-          }
+          queueNotify(derived);
 
           const firstLink = derived._subsHead;
           if (firstLink !== null) {
-            // Tail-loop direct handoff for linear chains (zero heap/bucket ops!)
+            // Tail-loop direct handoff for linear chains (zero heap/bucket ops)
             if (
               next === null &&
               heapSize === 0 &&
@@ -747,37 +559,21 @@ function runUpdateCycle() {
               depth = sub._depth;
               continue;
             }
-            /** @type {import('../types/internal.d.ts').InternalDepLink | null} */
+            /** @type {InternalDepLink | null} */
             let link = firstLink;
             for (; link !== null; link = link.nextSub) {
-              const sub = link.sub;
-              const subFlags = sub._flags;
-              sub._flags = subFlags | FLAG_MAYBE_DIRTY | FLAG_DIRTY;
-              if ((subFlags & FLAG_SCHEDULED) === 0) {
-                sub._flags |= FLAG_SCHEDULED;
-                enqueueCell(sub, sub._depth);
-              }
+              markAndSchedule(link.sub);
             }
           }
         } else {
-          // SourceCell at depth 0
-          if (
-            (flags & (FLAG_HAS_EFFECTS | FLAG_NOTIFY)) ===
-            FLAG_HAS_EFFECTS
-          ) {
-            cell._flags |= FLAG_NOTIFY;
-            NOTIFY_BUFFER[notifyLen++] = cell;
-          }
-          if (cell._subsHead !== null) {
-            scheduleFromSource(cell);
-          }
+          queueNotify(cell);
+          if (cell._subsHead !== null) scheduleSubscribers(cell);
         }
 
         cell = next;
       }
     }
 
-    // Clear all remaining MAYBE_DIRTY marks from unchanged branches before running effects.
     clearMarkedCells();
 
     const count = notifyLen;
@@ -801,22 +597,20 @@ class DepLink {
    * @param {DerivedCell<any>} sub
    * @param {DepLink | null} prevDep
    * @param {DepLink | null} nextDep
-   * @param {DepLink | null} prevSub
-   * @param {DepLink | null} nextSub
    */
-  constructor(dep, sub, prevDep, nextDep, prevSub, nextSub) {
+  constructor(dep, sub, prevDep, nextDep) {
     this.dep = dep;
     this.sub = sub;
     this.prevDep = prevDep;
     this.nextDep = nextDep;
-    this.prevSub = prevSub;
-    this.nextSub = nextSub;
+    /** @type {DepLink | null} */
+    this.prevSub = null;
+    /** @type {DepLink | null} */
+    this.nextSub = null;
   }
 }
 
-/**
- * @param {import('../types/internal.d.ts').InternalDepLink} link
- */
+/** @param {InternalDepLink} link */
 function unlinkSub(link) {
   const prevSub = link.prevSub;
   const nextSub = link.nextSub;
@@ -824,13 +618,10 @@ function unlinkSub(link) {
   else if (link.dep._subsHead === link) link.dep._subsHead = nextSub;
   if (nextSub !== null) nextSub.prevSub = prevSub;
   else if (link.dep._subsTail === link) link.dep._subsTail = prevSub;
-  link.prevSub = null;
-  link.nextSub = null;
+  link.prevSub = link.nextSub = null;
 }
 
-/**
- * @param {import('../types/internal.d.ts').InternalDepLink} link
- */
+/** @param {InternalDepLink} link */
 function unlinkDep(link) {
   const prevDep = link.prevDep;
   const nextDep = link.nextDep;
@@ -838,21 +629,18 @@ function unlinkDep(link) {
   else if (link.sub._depsHead === link) link.sub._depsHead = nextDep;
   if (nextDep !== null) nextDep.prevDep = prevDep;
   else if (link.sub._depsTail === link) link.sub._depsTail = prevDep;
-  link.prevDep = null;
-  link.nextDep = null;
+  link.prevDep = link.nextDep = null;
 }
 
-/**
- * @param {import('../types/internal.d.ts').InternalDepLink} link
- */
+/** @param {InternalDepLink} link */
 function unlinkBoth(link) {
   unlinkSub(link);
   unlinkDep(link);
 }
 
 /**
- * @param {import('../types/internal.d.ts').InternalCell} dep
- * @param {import('../types/internal.d.ts').InternalDepLink} link
+ * @param {InternalCell} dep
+ * @param {InternalDepLink} link
  */
 function appendSub(dep, link) {
   const tail = dep._subsTail;
@@ -866,12 +654,10 @@ function appendSub(dep, link) {
 /**
  * Tracks a dependency read inside a synchronous DerivedCell evaluation.
  * Checks positional cursor FIRST: O(1) with zero allocation in steady state.
- * @param {import('../types/internal.d.ts').InternalCell} dep
+ * @param {InternalCell} dep
  */
 function trackDependency(dep) {
-  if ((dep._flags & FLAG_MAYBE_DIRTY) !== 0) {
-    pullDirty(dep);
-  }
+  if ((dep._flags & FLAG_MAYBE_DIRTY) !== 0) pullDirty(dep);
 
   const cursor = activeDepCursor;
   if (cursor !== null && cursor.dep === dep) {
@@ -882,32 +668,19 @@ function trackDependency(dep) {
     return;
   }
 
-  const sub = /** @type {import('../types/internal.d.ts').InternalDerived} */ (
-    activeDerived
-  );
-  if (((dep._flags | sub._flags) & FLAG_DISPOSED) !== 0) {
-    return;
-  }
+  const sub = /** @type {InternalDerived} */ (activeDerived);
+  if (((dep._flags | sub._flags) & FLAG_DISPOSED) !== 0) return;
 
   const runVer = activeRunVersion;
   const prevTrack = dep._trackRun;
   if (prevTrack >= runVer) {
-    if (prevTrack === runVer) {
-      return;
-    }
-    for (
-      let l = sub._depsHead;
-      l !== cursor && l !== null;
-      l = l.nextDep
-    ) {
+    if (prevTrack === runVer) return;
+    for (let l = sub._depsHead; l !== cursor && l !== null; l = l.nextDep) {
       if (l.dep === dep) return;
     }
   }
   dep._trackRun = runVer;
-
-  if (dep._depth > activeMaxDepth) {
-    activeMaxDepth = dep._depth;
-  }
+  if (dep._depth > activeMaxDepth) activeMaxDepth = dep._depth;
 
   if (cursor !== null) {
     const nextCursor = cursor.nextDep;
@@ -920,19 +693,16 @@ function trackDependency(dep) {
   }
 
   const prevDep = activeLastMatched;
-  const link =
-    /** @type {import('../types/internal.d.ts').InternalDepLink} */ (
-      /** @type {unknown} */ (
-        new DepLink(
-          /** @type {Cell<any>} */ (/** @type {unknown} */ (dep)),
-          /** @type {DerivedCell<any>} */ (/** @type {unknown} */ (sub)),
-          /** @type {DepLink | null} */ (/** @type {unknown} */ (prevDep)),
-          /** @type {DepLink | null} */ (/** @type {unknown} */ (cursor)),
-          null,
-          null,
-        )
+  const link = /** @type {InternalDepLink} */ (
+    /** @type {any} */ (
+      new DepLink(
+        /** @type {any} */ (dep),
+        /** @type {any} */ (sub),
+        /** @type {any} */ (prevDep),
+        /** @type {any} */ (cursor),
       )
-    );
+    )
+  );
   if (prevDep !== null) prevDep.nextDep = link;
   else sub._depsHead = link;
   if (cursor !== null) cursor.prevDep = link;
@@ -956,17 +726,8 @@ function toError(value) {
   return new Error(`Non-Error value thrown: ${description}`, { cause: value });
 }
 
-function throwAnyErrors() {
-  if (cellErrors.length > 0) {
-    const errors = cellErrors.slice();
-    cellErrors.length = 0;
-    for (let i = 0; i < errors.length; i++) console.warn(errors[i]);
-    throw new CellUpdateError(errors);
-  }
-}
-
 /**
- * Throws only errors accumulated since `startIndex`, preserving any errors
+ * Throws errors accumulated since `startIndex`, preserving any errors
  * belonging to an enclosing update cycle.
  * @param {number} startIndex
  */
@@ -981,280 +742,79 @@ function throwErrorsSince(startIndex) {
 /** @template {*} out T */
 class Effect {
   /**
-   * @type {EffectOptions | undefined}
-   */
-  options;
-
-  /**
-   * @readonly
-   * @type {(newValue: T) => void}
-   */
-  callback;
-
-  /** @type {number} */
-  priority;
-
-  /** @type {boolean} */
-  once;
-
-  /** @type {Effect<T> | null} */
-  prev = null;
-
-  /** @type {Effect<T> | null} */
-  next = null;
-
-  /** @type {boolean} */
-  active = true;
-
-  /**
    * @param {(newValue: T) => void} callback
    * @param {EffectOptions} [options]
    */
   constructor(callback, options) {
+    /** @readonly */
     this.callback = callback;
     this.options = options;
     this.priority = options?.priority ?? 0;
     this.once = options?.once === true;
+    this.active = true;
   }
 }
 
 /**
- * Multi-listener container allocated lazily ONLY when a Cell has >= 2 listeners.
- * Keeps single-listener and zero-listener Cells lean (only 1 `_effects` field).
+ * Multi-listener container allocated lazily only when a Cell has >= 2 listeners.
+ * Uses a Map for O(1) lookup/insert/delete and caches an immutable callback snapshot.
  * @template {*} out T
  */
 class EffectList {
-  /** @type {Effect<T> | null} */
-  head;
-  /** @type {Effect<T> | null} */
-  tail;
-  /** @type {number} */
-  count;
-  /** @type {number} */
-  onceCount;
+  /** @type {Map<Function, Effect<T>>} */
+  map = new Map();
+  onceCount = 0;
   /** @type {Array<(newValue: T) => void> | null} */
   cachedCallbacks = null;
-  /** @type {Map<Function, Effect<T>> | null} */
-  map = null;
-  /** @type {Map<number, Effect<T>> | null} */
-  priorityMap = null;
-  /** @type {number[] | null} */
-  priorityKeys = null;
+  /** @type {number} */
+  #minPriority;
+  #sorted = true;
 
-  /**
-   * @param {Effect<T>} first
-   */
+  /** @param {Effect<T>} first */
   constructor(first) {
-    this.head = first;
-    this.tail = first;
-    this.count = 1;
-    this.onceCount = first.once ? 1 : 0;
+    this.map.set(first.callback, first);
+    if (first.once) this.onceCount = 1;
+    this.#minPriority = first.priority;
   }
 
-  /**
-   * Builds and caches a contiguous callback snapshot for fast iteration in `update()`.
-   * Invalidated (replaced with `null`, never mutated in place) on `insert`/`remove`.
-   * @returns {Array<(newValue: T) => void>}
-   */
-  rebuildCache() {
-    const arr = new Array(this.count);
-    let i = 0;
-    for (let node = this.head; node !== null; node = node.next) {
-      arr[i++] = node.callback;
-    }
-    this.cachedCallbacks = arr;
-    return arr;
-  }
-
-  /**
-   * @param {Function} callback
-   * @returns {Effect<T> | undefined}
-   */
-  find(callback) {
-    if (this.map !== null) return this.map.get(callback);
-    for (let node = this.head; node !== null; node = node.next) {
-      if (node.callback === callback) return node;
-    }
-    return undefined;
-  }
-
-  /**
-   * @param {Effect<T>} node
-   */
+  /** @param {Effect<T>} node */
   insert(node) {
     this.cachedCallbacks = null;
     if (node.once) this.onceCount++;
-    const priority = node.priority;
-    const head = this.head;
-    const tail = this.tail;
-
-    if (head === null) {
-      this.head = node;
-      this.tail = node;
-      if (this.priorityMap !== null) {
-        this.#recordPriorityTail(priority, node);
-      }
-    } else if (priority <= /** @type {Effect<T>} */ (tail).priority) {
-      const t = /** @type {Effect<T>} */ (tail);
-      node.prev = t;
-      t.next = node;
-      this.tail = node;
-      if (this.priorityMap !== null) {
-        this.#recordPriorityTail(priority, node);
-      }
-    } else if (priority > head.priority) {
-      node.next = head;
-      head.prev = node;
-      this.head = node;
-      if (this.priorityMap !== null) {
-        this.#recordPriorityTail(priority, node);
-      }
-    } else if (this.priorityMap !== null) {
-      this.#insertWithPriorityIndex(node, priority);
-    } else if (this.count <= 16) {
-      let cur = /** @type {Effect<T>} */ (tail).prev;
-      while (cur !== null && cur.priority < priority) {
-        cur = cur.prev;
-      }
-      this.#spliceAfter(cur, node);
-    } else {
-      this.#buildPriorityIndex();
-      this.#insertWithPriorityIndex(node, priority);
-    }
-
-    const nextCount = ++this.count;
-    if (this.map !== null) {
-      this.map.set(node.callback, node);
-    } else if (nextCount > 8) {
-      const map = new Map();
-      for (let cur = this.head; cur !== null; cur = cur.next) {
-        map.set(cur.callback, cur);
-      }
-      this.map = map;
-    }
+    if (node.priority > this.#minPriority) this.#sorted = false;
+    else this.#minPriority = node.priority;
+    this.map.set(node.callback, node);
   }
 
-  /**
-   * @param {Effect<T> | null} anchor
-   * @param {Effect<T>} node
-   */
-  #spliceAfter(anchor, node) {
-    if (anchor === null) {
-      const head = this.head;
-      node.prev = null;
-      node.next = head;
-      if (head !== null) head.prev = node;
-      else this.tail = node;
-      this.head = node;
-    } else {
-      const next = anchor.next;
-      node.prev = anchor;
-      node.next = next;
-      anchor.next = node;
-      if (next !== null) next.prev = node;
-      else this.tail = node;
-    }
-  }
-
-  #buildPriorityIndex() {
-    /** @type {Map<number, Effect<T>>} */
-    const map = new Map();
-    /** @type {number[]} */
-    const keys = [];
-    for (let cur = this.head; cur !== null; cur = cur.next) {
-      if (!map.has(cur.priority)) keys.push(cur.priority);
-      map.set(cur.priority, cur);
-    }
-    this.priorityMap = map;
-    this.priorityKeys = keys;
-  }
-
-  /**
-   * @param {number} priority
-   * @param {Effect<T>} node
-   */
-  #recordPriorityTail(priority, node) {
-    const map = /** @type {Map<number, Effect<T>>} */ (this.priorityMap);
-    const keys = /** @type {number[]} */ (this.priorityKeys);
-    if (!map.has(priority)) {
-      const idx = findPriorityIndex(keys, priority);
-      keys.splice(idx, 0, priority);
-    }
-    map.set(priority, node);
-  }
-
-  /**
-   * @param {Effect<T>} node
-   * @param {number} priority
-   */
-  #insertWithPriorityIndex(node, priority) {
-    const map = /** @type {Map<number, Effect<T>>} */ (this.priorityMap);
-    const keys = /** @type {number[]} */ (this.priorityKeys);
-    const existingTail = map.get(priority);
-    if (existingTail !== undefined) {
-      this.#spliceAfter(existingTail, node);
-      map.set(priority, node);
-    } else {
-      const idx = findPriorityIndex(keys, priority);
-      const anchor = idx > 0 ? map.get(keys[idx - 1]) ?? null : null;
-      this.#spliceAfter(anchor, node);
-      keys.splice(idx, 0, priority);
-      map.set(priority, node);
-    }
-  }
-
-  /**
-   * @param {Effect<T>} node
-   */
+  /** @param {Effect<T>} node */
   remove(node) {
     this.cachedCallbacks = null;
     if (node.once) this.onceCount--;
-    const prev = node.prev;
-    const next = node.next;
-    if (prev !== null) prev.next = next;
-    else this.head = next;
-    if (next !== null) next.prev = prev;
-    else this.tail = prev;
-    node.prev = null;
-    node.next = null;
-    this.count--;
-
-    if (this.map !== null) {
-      this.map.delete(node.callback);
-    }
-    if (this.priorityMap !== null) {
-      const p = node.priority;
-      if (this.priorityMap.get(p) === node) {
-        if (prev !== null && prev.priority === p) {
-          this.priorityMap.set(p, prev);
-        } else {
-          this.priorityMap.delete(p);
-          const keys = /** @type {number[]} */ (this.priorityKeys);
-          const idx = findPriorityIndex(keys, p);
-          if (idx < keys.length && keys[idx] === p) {
-            keys.splice(idx, 1);
-          }
-        }
-      }
-    }
+    this.map.delete(node.callback);
   }
-}
 
-/**
- * Binary search in descending-sorted priority array.
- * @param {number[]} keys
- * @param {number} priority
- * @returns {number}
- */
-function findPriorityIndex(keys, priority) {
-  let low = 0;
-  let high = keys.length;
-  while (low < high) {
-    const mid = (low + high) >>> 1;
-    if (keys[mid] > priority) low = mid + 1;
-    else high = mid;
+  /** @returns {Effect<T>[]} */
+  getOrderedEffects() {
+    const arr = Array.from(this.map.values());
+    if (!this.#sorted) arr.sort((a, b) => b.priority - a.priority);
+    return arr;
   }
-  return low;
+
+  /** @returns {Array<(newValue: T) => void>} */
+  getCallbacks() {
+    if (this.cachedCallbacks !== null) return this.cachedCallbacks;
+    const len = this.map.size;
+    const cbs = new Array(len);
+    if (this.#sorted) {
+      let i = 0;
+      for (const node of this.map.values()) cbs[i++] = node.callback;
+    } else {
+      const effects = this.getOrderedEffects();
+      for (let i = 0; i < len; i++) cbs[i] = effects[i].callback;
+    }
+    this.cachedCallbacks = cbs;
+    return cbs;
+  }
 }
 
 export class LocalContext {
@@ -1276,9 +836,7 @@ export class LocalContext {
     }
 
     for (const [cell, effects] of this.effects) {
-      const internal = /** @type {import('../types/internal.d.ts').InternalCell} */ (
-        /** @type {unknown} */ (cell)
-      );
+      const internal = /** @type {InternalCell} */ (/** @type {any} */ (cell));
       for (const effect of effects) internal._removeEffect(effect);
     }
 
@@ -1373,7 +931,7 @@ export class Cell {
     /** @type {Set<DerivedCell<any>>} */
     const set = new Set();
     for (let link = this._subsHead; link !== null; link = link.nextSub) {
-      set.add(/** @type {DerivedCell<any>} */ (/** @type {unknown} */ (link.sub)));
+      set.add(link.sub);
     }
     return set;
   }
@@ -1391,13 +949,7 @@ export class Cell {
    * @returns {T} The value of the Cell.
    */
   get() {
-    if (activeDerived !== null) {
-      trackDependency(
-        /** @type {import('../types/internal.d.ts').InternalCell} */ (
-          /** @type {unknown} */ (this)
-        ),
-      );
-    }
+    if (activeDerived !== null) trackDependency(/** @type {any} */ (this));
     return this.wvalue;
   }
 
@@ -1414,13 +966,7 @@ export class Cell {
    * @protected @type {T}
    */
   get revalued() {
-    if (activeDerived !== null) {
-      trackDependency(
-        /** @type {import('../types/internal.d.ts').InternalCell} */ (
-          /** @type {unknown} */ (this)
-        ),
-      );
-    }
+    if (activeDerived !== null) trackDependency(/** @type {any} */ (this));
     return this.wvalue;
   }
 
@@ -1448,7 +994,7 @@ export class Cell {
     const current = this._effects;
     if (current !== null) {
       if ((this._flags & FLAG_MULTI_EFFECTS) !== 0) {
-        container = /** @type {EffectList<T>} */ (current).find(callback);
+        container = /** @type {EffectList<T>} */ (current).map.get(callback);
       } else if (/** @type {Effect<T>} */ (current).callback === callback) {
         container = /** @type {Effect<T>} */ (current);
       }
@@ -1499,7 +1045,7 @@ export class Cell {
 
     const list = /** @type {EffectList<T>} */ (current);
     list.remove(node);
-    if (list.count === 0) {
+    if (list.map.size === 0) {
       this._flags &= ~FLAG_HAS_EFFECTS;
     }
   }
@@ -1540,7 +1086,7 @@ export class Cell {
       if (single.callback === callback) this._removeEffect(single);
       return;
     }
-    const node = /** @type {EffectList<T>} */ (current).find(callback);
+    const node = /** @type {EffectList<T>} */ (current).map.get(callback);
     if (node !== undefined) this._removeEffect(node);
   }
 
@@ -1579,30 +1125,18 @@ export class Cell {
     }
 
     const list = /** @type {EffectList<T>} */ (current);
-    const count = list.count;
-    if (count === 0) return;
+    if (list.map.size === 0) return;
 
-    if (count === 1) {
-      this.#invokeSingleEffect(/** @type {Effect<T>} */ (list.head), wvalue);
-      return;
-    }
-
-    // Fast path when no `once` listeners exist: iterate cached immutable flat array
-    // directly with zero per-update copying and zero Effect node indirection.
     if (list.onceCount === 0) {
-      const cbs =
-        list.cachedCallbacks !== null
-          ? list.cachedCallbacks
-          : list.rebuildCache();
+      const cbs = list.getCallbacks();
       if (BATCH_NESTING_LEVEL > 0) {
         for (let i = 0, len = cbs.length; i < len; i++) {
           queueBatchedEffect(cbs[i], wvalue);
         }
       } else {
         for (let i = 0, len = cbs.length; i < len; i++) {
-          const fn = cbs[i];
           try {
-            fn(wvalue);
+            cbs[i](wvalue);
           } catch (e) {
             cellErrors.push(toError(e));
           }
@@ -1611,34 +1145,9 @@ export class Cell {
       return;
     }
 
-    // Multi-listener path with `once` listeners: stack-sliced reusable buffer
-    const base = EFFECT_SNAPSHOT_TOP;
-    let idx = base;
-    for (let node = list.head; node !== null; node = node.next) {
-      EFFECT_SNAPSHOT[idx++] = node;
-    }
-    EFFECT_SNAPSHOT_TOP = idx;
-    try {
-      if (BATCH_NESTING_LEVEL > 0) {
-        for (let i = base; i < idx; i++) {
-          const effect = /** @type {Effect<T>} */ (EFFECT_SNAPSHOT[i]);
-          if (effect.once) this._removeEffect(effect);
-          queueBatchedEffect(effect.callback, wvalue);
-        }
-      } else {
-        for (let i = base; i < idx; i++) {
-          const effect = /** @type {Effect<T>} */ (EFFECT_SNAPSHOT[i]);
-          if (effect.once) this._removeEffect(effect);
-          try {
-            effect.callback(wvalue);
-          } catch (e) {
-            cellErrors.push(toError(e));
-          }
-        }
-      }
-    } finally {
-      for (let i = base; i < idx; i++) EFFECT_SNAPSHOT[i] = null;
-      EFFECT_SNAPSHOT_TOP = base;
+    const effects = list.getOrderedEffects();
+    for (let i = 0, len = effects.length; i < len; i++) {
+      this.#invokeSingleEffect(effects[i], wvalue);
     }
   }
 
@@ -2030,7 +1539,7 @@ export class DerivedCell extends Cell {
     /** @type {Set<Cell<any>>} */
     const set = new Set();
     for (let link = this._depsHead; link !== null; link = link.nextDep) {
-      set.add(/** @type {Cell<any>} */ (/** @type {unknown} */ (link.dep)));
+      set.add(link.dep);
     }
     return set;
   }
@@ -2049,9 +1558,7 @@ export class DerivedCell extends Cell {
     const prevDepCursor = activeDepCursor;
     const prevLastMatched = activeLastMatched;
 
-    const self = /** @type {import('../types/internal.d.ts').InternalDerived} */ (
-      /** @type {unknown} */ (this)
-    );
+    const self = /** @type {InternalDerived} */ (/** @type {any} */ (this));
     activeDerived = self;
     activeMaxDepth = 0;
     activeRunVersion = ++trackRunCounter;
@@ -2064,26 +1571,23 @@ export class DerivedCell extends Cell {
       cellErrors.push(toError(e));
       return this.wvalue;
     } finally {
-      /** @type {import('../types/internal.d.ts').InternalDepLink | null} */
+      /** @type {InternalDepLink | null} */
       let stale = activeDepCursor;
       if (stale !== null) {
-        const lastMatched =
-          /** @type {import('../types/internal.d.ts').InternalDepLink | null} */ (
-            activeLastMatched
-          );
+        const lastMatched = /** @type {InternalDepLink | null} */ (
+          activeLastMatched
+        );
         if (lastMatched !== null) {
           lastMatched.nextDep = null;
           self._depsTail = lastMatched;
         } else {
-          self._depsHead = null;
-          self._depsTail = null;
+          self._depsHead = self._depsTail = null;
         }
         while (stale !== null) {
-          /** @type {import('../types/internal.d.ts').InternalDepLink | null} */
+          /** @type {InternalDepLink | null} */
           const next = stale.nextDep;
           unlinkSub(stale);
-          stale.prevDep = null;
-          stale.nextDep = null;
+          stale.prevDep = stale.nextDep = null;
           stale = next;
         }
       }
@@ -2115,37 +1619,30 @@ export class DerivedCell extends Cell {
     if ((this._flags & FLAG_DISPOSED) !== 0) return;
     this._flags |= FLAG_DISPOSED;
 
-    const self = /** @type {import('../types/internal.d.ts').InternalDerived} */ (
-      /** @type {unknown} */ (this)
-    );
+    const self = /** @type {InternalDerived} */ (/** @type {any} */ (this));
     let depLink = self._depsHead;
-    self._depsHead = null;
-    self._depsTail = null;
+    self._depsHead = self._depsTail = null;
     while (depLink !== null) {
       const next = depLink.nextDep;
       unlinkSub(depLink);
-      depLink.prevDep = null;
-      depLink.nextDep = null;
+      depLink.prevDep = depLink.nextDep = null;
       depLink = next;
     }
 
     let subLink = self._subsHead;
-    self._subsHead = null;
-    self._subsTail = null;
+    self._subsHead = self._subsTail = null;
     const isAsync = (this._flags & FLAG_ASYNC) !== 0;
     while (subLink !== null) {
       const next = subLink.nextSub;
       const sub = subLink.sub;
       unlinkDep(subLink);
       if ((sub._flags & FLAG_ASYNC) !== 0) {
-        const asyncSub =
-          /** @type {import('../types/internal.d.ts').InternalAsync} */ (sub);
+        const asyncSub = /** @type {InternalAsync} */ (sub);
         if (asyncSub._depMap.delete(this) && isAsync) {
           asyncSub._asyncSourceCount--;
         }
       }
-      subLink.prevSub = null;
-      subLink.nextSub = null;
+      subLink.prevSub = subLink.nextSub = null;
       subLink = next;
     }
   }
@@ -2153,71 +1650,46 @@ export class DerivedCell extends Cell {
 
 /**
  * Out-of-line dispatcher so `SourceCell.prototype.set` stays tiny and inlinable in V8.
- * @param {import('../types/internal.d.ts').InternalCell} cell
+ * @param {InternalCell} cell
  */
 function dispatchSourceChange(cell) {
-  const firstLink = cell._subsHead;
-  if (firstLink === null) {
-    if (!IS_UPDATING) {
-      IS_UPDATING = true;
-      try {
-        cell.update();
-        if (heapSize > 0 || notifyLen > 0) runUpdateCycle();
-      } catch (e) {
-        resetSchedulerOnError();
-        cellErrors.push(toError(e));
-      } finally {
-        IS_UPDATING = false;
-      }
-      if (cellErrors.length > 0) throwAnyErrors();
-      return;
+  if (IS_UPDATING) {
+    if ((cell._flags & FLAG_SCHEDULED) === 0) {
+      cell._flags |= FLAG_SCHEDULED;
+      enqueueCell(cell, 0);
     }
-  } else if (!IS_UPDATING) {
-    // Ultra-fast single-leaf-derived path: source -> single sync derived -> listener(s)
-    if (firstLink.nextSub === null && (cell._flags & FLAG_HAS_EFFECTS) === 0) {
-      const sub = firstLink.sub;
-      if ((sub._flags & FLAG_ASYNC_DERIVED) === 0 && sub._subsHead === null) {
-        IS_UPDATING = true;
-        try {
-          if (recomputeDerived(sub) && (sub._flags & FLAG_HAS_EFFECTS) !== 0) {
-            sub.update();
-          }
-          if (heapSize > 0 || notifyLen > 0) runUpdateCycle();
-        } catch (e) {
-          resetSchedulerOnError();
-          cellErrors.push(toError(e));
-        } finally {
-          IS_UPDATING = false;
-        }
-        if (cellErrors.length > 0) throwAnyErrors();
-        return;
-      }
-    }
-
-    // Direct source dispatch: skip depth-0 bucket roundtrip
-    IS_UPDATING = true;
-    try {
-      if ((cell._flags & (FLAG_HAS_EFFECTS | FLAG_NOTIFY)) === FLAG_HAS_EFFECTS) {
-        cell._flags |= FLAG_NOTIFY;
-        NOTIFY_BUFFER[notifyLen++] = cell;
-      }
-      scheduleFromSource(cell);
-      runUpdateCycle();
-    } catch (e) {
-      resetSchedulerOnError();
-      cellErrors.push(toError(e));
-    } finally {
-      IS_UPDATING = false;
-    }
-    if (cellErrors.length > 0) throwAnyErrors();
     return;
   }
 
-  if ((cell._flags & FLAG_SCHEDULED) === 0) {
-    cell._flags |= FLAG_SCHEDULED;
-    enqueueCell(cell, 0);
+  const firstLink = cell._subsHead;
+  IS_UPDATING = true;
+  try {
+    if (firstLink === null) {
+      cell.update();
+      if (heapSize > 0 || notifyLen > 0) runUpdateCycle();
+    } else if (
+      firstLink.nextSub === null &&
+      (cell._flags & FLAG_HAS_EFFECTS) === 0 &&
+      (firstLink.sub._flags & FLAG_ASYNC_DERIVED) === 0 &&
+      firstLink.sub._subsHead === null
+    ) {
+      const sub = firstLink.sub;
+      if (recomputeDerived(sub) && (sub._flags & FLAG_HAS_EFFECTS) !== 0) {
+        sub.update();
+      }
+      if (heapSize > 0 || notifyLen > 0) runUpdateCycle();
+    } else {
+      queueNotify(cell);
+      scheduleSubscribers(cell);
+      runUpdateCycle();
+    }
+  } catch (e) {
+    resetSchedulerOnError();
+    cellErrors.push(toError(e));
+  } finally {
+    IS_UPDATING = false;
   }
-  if (!IS_UPDATING) triggerUpdate();
+  if (cellErrors.length > 0) throwErrorsSince(0);
 }
 
 /**
@@ -2262,7 +1734,7 @@ export class SourceCell extends Cell {
       typeof value === 'object' &&
       value !== null
     ) {
-      if (deepEqualObjects(oldValue, value)) return;
+      if (compareObjects(oldValue, value, 0, undefined, null)) return;
     } else if (oldValue !== oldValue && value !== value) {
       return;
     }
@@ -2271,36 +1743,25 @@ export class SourceCell extends Cell {
     if (this._subsHead === null && (this._flags & FLAG_HAS_EFFECTS) === 0) {
       return;
     }
-    dispatchSourceChange(
-      /** @type {import('../types/internal.d.ts').InternalCell} */ (
-        /** @type {unknown} */ (this)
-      ),
-    );
+    dispatchSourceChange(/** @type {any} */ (this));
   }
 }
 
 /**
- * Collects upstream AsyncCells in topological order (ancestors before descendants).
- * Returns null if NO upstream AsyncCell currently has an in-flight computation,
- * stamping `_cleanEpoch` on every visited node so repeated reads stay O(1) even
- * if an unrelated AsyncCell elsewhere is hung indefinitely.
- * Iterative post-order DFS: O(V + E), never overflows the JS call stack.
- * @param {import('../types/internal.d.ts').InternalAsync} root
- * @returns {import('../types/internal.d.ts').InternalAsync[] | null}
+ * Iteratively collects upstream AsyncCells in topological order (ancestors first).
+ * Returns null if none are in flight, stamping `_cleanEpoch` on visited nodes.
+ * @param {InternalAsync} root
+ * @returns {InternalAsync[] | null}
  */
 function collectPendingUpstreamOrder(root) {
   const epoch = ASYNC_START_EPOCH;
-  /** @type {import('../types/internal.d.ts').InternalAsync[]} */
+  /** @type {InternalAsync[]} */
   const order = [];
-  /** @type {Set<import('../types/internal.d.ts').InternalAsync>} */
-  const visited = new Set();
-  /** @type {Array<import('../types/internal.d.ts').InternalAsync>} */
+  const visited = new Set([root]);
   const nodeStack = [root];
-  /** @type {Array<import('../types/internal.d.ts').InternalDepLink | null>} */
+  /** @type {Array<InternalDepLink | null>} */
   const edgeStack = [root._depsHead];
   let foundPending = false;
-
-  visited.add(root);
 
   while (nodeStack.length > 0) {
     const top = nodeStack.length - 1;
@@ -2309,45 +1770,31 @@ function collectPendingUpstreamOrder(root) {
     while (link !== null) {
       const dep = link.dep;
       link = link.nextDep;
-      if ((dep._flags & FLAG_ASYNC) !== 0) {
-        const asyncDep =
-          /** @type {import('../types/internal.d.ts').InternalAsync} */ (dep);
-        if (asyncDep._inFlight === null && asyncDep._cleanEpoch === epoch) {
-          continue;
-        }
-        if (!visited.has(asyncDep)) {
-          visited.add(asyncDep);
-          edgeStack[top] = link;
-          if (asyncDep._inFlight !== null) foundPending = true;
-          nodeStack.push(asyncDep);
-          edgeStack.push(asyncDep._depsHead);
-          pushed = true;
-          break;
-        }
+      if ((dep._flags & FLAG_ASYNC) === 0) continue;
+      const asyncDep = /** @type {InternalAsync} */ (dep);
+      if (asyncDep._inFlight === null && asyncDep._cleanEpoch === epoch) continue;
+      if (!visited.has(asyncDep)) {
+        visited.add(asyncDep);
+        edgeStack[top] = link;
+        if (asyncDep._inFlight !== null) foundPending = true;
+        nodeStack.push(asyncDep);
+        edgeStack.push(asyncDep._depsHead);
+        pushed = true;
+        break;
       }
     }
     if (!pushed) {
-      const finished =
-        /** @type {import('../types/internal.d.ts').InternalAsync} */ (
-          nodeStack.pop()
-        );
+      const finished = /** @type {InternalAsync} */ (nodeStack.pop());
       edgeStack.pop();
-      if (finished !== root) {
-        order.push(finished);
-      }
+      if (finished !== root) order.push(finished);
     }
   }
 
   if (!foundPending) {
-    for (let i = 0; i < order.length; i++) {
-      order[i]._cleanEpoch = epoch;
-    }
-    if (root._inFlight === null) {
-      root._cleanEpoch = epoch;
-    }
+    for (let i = 0; i < order.length; i++) order[i]._cleanEpoch = epoch;
+    if (root._inFlight === null) root._cleanEpoch = epoch;
     return null;
   }
-
   return order;
 }
 
@@ -2373,8 +1820,6 @@ export class AsyncCell extends DerivedCell {
   _asyncSourceCount = 0;
   /** @private @type {Promise<void> | null} */
   _inFlight = null;
-  /** @protected @type {number} */
-  _activeDepth = -1;
   /** @protected @type {number} */
   _cleanEpoch = -1;
 
@@ -2433,9 +1878,7 @@ export class AsyncCell extends DerivedCell {
     let lastStableValue = /** @type {T | null} */ (null);
     let runId = 0;
 
-    const self = /** @type {import('../types/internal.d.ts').InternalAsync} */ (
-      /** @type {unknown} */ (this)
-    );
+    const self = /** @type {InternalAsync} */ (/** @type {any} */ (this));
 
     this.computedFn = () => {
       if ((this._flags & FLAG_DISPOSED) !== 0) return this.wvalue;
@@ -2456,36 +1899,24 @@ export class AsyncCell extends DerivedCell {
           return cell.peek();
         }
 
-        const dep = /** @type {import('../types/internal.d.ts').InternalCell} */ (
-          /** @type {unknown} */ (cell)
-        );
-        if ((dep._flags & FLAG_MAYBE_DIRTY) !== 0) {
-          pullDirty(dep);
-        }
+        const dep = /** @type {InternalCell} */ (/** @type {any} */ (cell));
+        if ((dep._flags & FLAG_MAYBE_DIRTY) !== 0) pullDirty(dep);
         if ((dep._flags & FLAG_DISPOSED) === 0) {
           const depDepth = dep._depth;
           if (depDepth > maxDepth) maxDepth = depDepth;
-          // Maintain topological depth invariant immediately so O(1) upstream
-          // shortcut stays valid even before the first run finishes.
           if (depDepth >= this._depth) {
             this._depth = depDepth + 1;
-            updateActiveAsyncDepth(self, this._depth);
             if (this._subsHead !== null) propagateDepthIncrease(self);
           }
           if (!nextSources.has(cell)) {
             nextSources.add(cell);
             if (!this._depMap.has(cell)) {
               const tail = this._depsTail;
-              const link = new DepLink(cell, this, tail, null, null, null);
+              const link = new DepLink(cell, this, tail, null);
               if (tail !== null) tail.nextDep = link;
               else this._depsHead = link;
               this._depsTail = link;
-              appendSub(
-                dep,
-                /** @type {import('../types/internal.d.ts').InternalDepLink} */ (
-                  /** @type {unknown} */ (link)
-                ),
-              );
+              appendSub(dep, /** @type {any} */ (link));
               this._depMap.set(cell, link);
               if ((dep._flags & FLAG_ASYNC) !== 0) {
                 this._asyncSourceCount++;
@@ -2500,9 +1931,7 @@ export class AsyncCell extends DerivedCell {
         if ((dep._flags & FLAG_ASYNC) !== 0 && value instanceof Promise) {
           value.then(() => {
             if (runId === currentRunId) {
-              this.#consumed.add(
-                /** @type {AsyncCell<any>} */ (/** @type {unknown} */ (cell)),
-              );
+              this.#consumed.add(/** @type {any} */ (cell));
             }
           });
         }
@@ -2530,28 +1959,35 @@ export class AsyncCell extends DerivedCell {
 
       this.#controller?.abort();
       this.#controller = new AbortController();
-
-      // Mark active BEFORE calling fn(get, ...) so child reads know this cell is in flight.
       markAsyncActive(self);
 
-      const state = { changed: false, failed: false };
+      let changed = false;
       let settled = false;
       /** @type {() => void} */
       let abandonComputation = () => {};
-
       const wasInitial = lastStablePromise === initialState;
+
+      /** @param {any} [err] */
+      const finishPending = (err) => {
+        const resolvePending = this.#resolvePending;
+        this.#resolvePending = undefined;
+        if (err !== undefined) {
+          Cell.batch(() => {
+            this.pending.set(false);
+            this.error.set(err);
+          });
+        } else {
+          this.pending.set(false);
+        }
+        resolvePending?.();
+      };
 
       /** @type {Promise<T>} */
       const current = new Promise((resolve) => {
         abandonComputation = () => {
           if (settled) return;
           settled = true;
-          if (currentRunId === runId) {
-            const resolvePending = this.#resolvePending;
-            this.#resolvePending = undefined;
-            this.pending.set(false);
-            resolvePending?.();
-          }
+          if (currentRunId === runId) finishPending();
           resolve(lastStablePromise);
         };
 
@@ -2560,11 +1996,8 @@ export class AsyncCell extends DerivedCell {
           if (settled) return;
           settled = true;
           if (currentRunId === runId) {
-            const resolvePending = this.#resolvePending;
-            this.#resolvePending = undefined;
-            state.changed = !valuesEqual(lastStableValue, value);
-            this.pending.set(false);
-            resolvePending?.();
+            changed = !valuesEqual(lastStableValue, value);
+            finishPending();
           }
           resolve(value);
         };
@@ -2573,30 +2006,12 @@ export class AsyncCell extends DerivedCell {
         const onRejected = (error) => {
           if (settled) return;
           settled = true;
-          state.failed = true;
-          if (currentRunId === runId) {
-            const resolvePending = this.#resolvePending;
-            this.#resolvePending = undefined;
-            Cell.batch(() => {
-              this.pending.set(false);
-              this.error.set(error);
-            });
-            resolvePending?.();
-          }
+          if (currentRunId === runId) finishPending(error);
           resolve(lastStablePromise);
         };
 
         try {
-          const result = fn(get, this._signal);
-          if (
-            result !== null &&
-            (typeof result === 'object' || typeof result === 'function') &&
-            typeof (/** @type {any} */ (result).then) === 'function'
-          ) {
-            /** @type {PromiseLike<T>} */ (result).then(onFulfilled, onRejected);
-          } else {
-            Promise.resolve(result).then(onFulfilled, onRejected);
-          }
+          Promise.resolve(fn(get, this._signal)).then(onFulfilled, onRejected);
         } catch (error) {
           Promise.resolve().then(() => onRejected(error));
         }
@@ -2612,17 +2027,9 @@ export class AsyncCell extends DerivedCell {
         try {
           for (const [source, link] of this._depMap) {
             if (!nextSources.has(source)) {
-              unlinkBoth(
-                /** @type {import('../types/internal.d.ts').InternalDepLink} */ (
-                  /** @type {unknown} */ (link)
-                ),
-              );
+              unlinkBoth(/** @type {any} */ (link));
               this._depMap.delete(source);
-              const internalSource =
-                /** @type {import('../types/internal.d.ts').InternalCell} */ (
-                  /** @type {unknown} */ (source)
-                );
-              if ((internalSource._flags & FLAG_ASYNC) !== 0) {
+              if ((/** @type {any} */ (source)._flags & FLAG_ASYNC) !== 0) {
                 this._asyncSourceCount--;
               }
             }
@@ -2630,7 +2037,6 @@ export class AsyncCell extends DerivedCell {
           const nextDepth = maxDepth + 1;
           if (nextDepth > this._depth) {
             this._depth = nextDepth;
-            updateActiveAsyncDepth(self, nextDepth);
             if (this._subsHead !== null) propagateDepthIncrease(self);
           } else {
             this._depth = nextDepth;
@@ -2638,17 +2044,14 @@ export class AsyncCell extends DerivedCell {
           lastStableValue = value;
           lastStablePromise = current;
 
-          if (!wasInitial && state.changed) {
+          if (!wasInitial && changed) {
             let scheduledAny = false;
             let markTop = 0;
             for (let link = self._subsHead; link !== null; link = link.nextSub) {
               const child = link.sub;
               if ((child._flags & FLAG_ASYNC_DERIVED) === 0) continue;
               if ((child._flags & FLAG_DISPOSED) !== 0) continue;
-              const asyncChild =
-                /** @type {import('../types/internal.d.ts').InternalAsync} */ (
-                  child
-                );
+              const asyncChild = /** @type {InternalAsync} */ (child);
               if (asyncChild.pending.peek() && !asyncChild._hasConsumed(this)) {
                 continue;
               }
@@ -2676,8 +2079,7 @@ export class AsyncCell extends DerivedCell {
             const errorStart = cellErrors.length;
             this.update();
             if (cellErrors.length > errorStart) {
-              const errors = cellErrors.splice(errorStart);
-              console.error(new CellUpdateError(errors));
+              console.error(new CellUpdateError(cellErrors.splice(errorStart)));
             }
           }
         } finally {
@@ -2689,10 +2091,8 @@ export class AsyncCell extends DerivedCell {
       });
 
       this._inFlight = inFlight;
-
       this.#abandonLastComputation?.();
       this.#abandonLastComputation = abandonComputation;
-
       return this.wvalue;
     };
 
@@ -2719,13 +2119,11 @@ export class AsyncCell extends DerivedCell {
   }
 
   /**
-   * @param {import('../types/internal.d.ts').InternalAsync[] | null} initialOrder
+   * @param {InternalAsync[] | null} initialOrder
    * @returns {Promise<T>}
    */
   async #waitForReady(initialOrder) {
-    const self = /** @type {import('../types/internal.d.ts').InternalAsync} */ (
-      /** @type {unknown} */ (this)
-    );
+    const self = /** @type {InternalAsync} */ (/** @type {any} */ (this));
     let order = initialOrder;
     while (true) {
       let waited = false;
@@ -2736,9 +2134,7 @@ export class AsyncCell extends DerivedCell {
             waited = true;
             try {
               await flight;
-            } catch {
-              // Ignore upstream listener errors so downstream value reads still resolve.
-            }
+            } catch {}
           }
         }
         order = null;
@@ -2748,7 +2144,7 @@ export class AsyncCell extends DerivedCell {
         await this.#pendingPromise;
       }
       if (
-        (ACTIVE_ASYNC_COUNT === 0 ||
+        (ACTIVE_ASYNC.size === 0 ||
           this._asyncSourceCount === 0 ||
           this._cleanEpoch === ASYNC_START_EPOCH ||
           this._depth <= MIN_ACTIVE_ASYNC_DEPTH) &&
@@ -2756,13 +2152,11 @@ export class AsyncCell extends DerivedCell {
       ) {
         return this.wvalue;
       }
-      if (ACTIVE_ASYNC_COUNT > 0 && this._asyncSourceCount > 0) {
+      if (ACTIVE_ASYNC.size > 0 && this._asyncSourceCount > 0) {
         order = collectPendingUpstreamOrder(self);
         if (order !== null) continue;
       }
-      if (!this.pending.peek() || !waited) {
-        return this.wvalue;
-      }
+      if (!this.pending.peek() || !waited) return this.wvalue;
     }
   }
 
@@ -2771,13 +2165,7 @@ export class AsyncCell extends DerivedCell {
    * @returns {Promise<T>}
    */
   get() {
-    if (activeDerived !== null) {
-      trackDependency(
-        /** @type {import('../types/internal.d.ts').InternalCell} */ (
-          /** @type {unknown} */ (this)
-        ),
-      );
-    }
+    if (activeDerived !== null) trackDependency(/** @type {any} */ (this));
     return this.peek();
   }
 
@@ -2786,11 +2174,7 @@ export class AsyncCell extends DerivedCell {
     this.#abandonLastComputation?.();
     if (this._inFlight !== null) {
       this._inFlight = null;
-      markAsyncInactive(
-        /** @type {import('../types/internal.d.ts').InternalAsync} */ (
-          /** @type {unknown} */ (this)
-        ),
-      );
+      markAsyncInactive(/** @type {any} */ (this));
     }
     this._depMap.clear();
     this._asyncSourceCount = 0;
@@ -2805,20 +2189,15 @@ export class AsyncCell extends DerivedCell {
   peek() {
     if (this.pending.peek()) return this.#waitForReady(null);
     if (
-      ACTIVE_ASYNC_COUNT === 0 ||
+      ACTIVE_ASYNC.size === 0 ||
       this._asyncSourceCount === 0 ||
       this._cleanEpoch === ASYNC_START_EPOCH ||
       this._depth <= MIN_ACTIVE_ASYNC_DEPTH
     ) {
       return this.wvalue;
     }
-    const order = collectPendingUpstreamOrder(
-      /** @type {import('../types/internal.d.ts').InternalAsync} */ (
-        /** @type {unknown} */ (this)
-      ),
-    );
-    if (order === null) return this.wvalue;
-    return this.#waitForReady(order);
+    const order = collectPendingUpstreamOrder(/** @type {any} */ (this));
+    return order === null ? this.wvalue : this.#waitForReady(order);
   }
 }
 
@@ -3048,18 +2427,9 @@ function valuesEqual(a, b) {
     typeof b === 'object' &&
     b !== null
   ) {
-    return deepEqualObjects(a, b);
+    return compareObjects(a, b, 0, undefined, null);
   }
   return a !== a && b !== b;
-}
-
-/**
- * @param {any} a
- * @param {any} b
- * @returns {boolean}
- */
-function deepEqualObjects(a, b) {
-  return deepEqualRec(a, b, 0, undefined);
 }
 
 /**
@@ -3069,11 +2439,9 @@ function deepEqualObjects(a, b) {
  * @returns {boolean}
  */
 function markSeen(a, b, seen) {
-  let partners = seen.get(a);
+  const partners = seen.get(a);
   if (partners === undefined) {
-    partners = new Set();
-    partners.add(b);
-    seen.set(a, partners);
+    seen.set(a, new Set([b]));
     return false;
   }
   if (partners.has(b)) return true;
@@ -3082,83 +2450,28 @@ function markSeen(a, b, seen) {
 }
 
 /**
- * @param {any[]} a
- * @param {any[]} b
- * @param {number} depth
+ * @param {any} va
+ * @param {any} vb
+ * @param {number} nextDepth
  * @param {Map<object, Set<object>> | undefined} seen
+ * @param {any[] | null} stack
  * @returns {boolean}
  */
-function deepEqualArray(a, b, depth, seen) {
-  const length = a.length;
-  if (length !== b.length) return false;
-  if (depth >= 2) {
-    if (seen === undefined) seen = new Map();
-    if (markSeen(a, b, seen)) return true;
-    if (depth >= 64) return deepEqualIterative(a, b, seen);
-  }
-  const nextDepth = depth + 1;
-  for (let i = 0; i < length; i++) {
-    const va = a[i];
-    const vb = b[i];
-    if (va === vb) continue;
-    if (
-      typeof va === 'object' &&
-      va !== null &&
-      typeof vb === 'object' &&
-      vb !== null
-    ) {
-      if (!deepEqualRec(va, vb, nextDepth, seen)) return false;
-    } else if (!(va !== va && vb !== vb)) {
-      return false;
+function equalEntry(va, vb, nextDepth, seen, stack) {
+  if (va === vb) return true;
+  if (
+    typeof va === 'object' &&
+    va !== null &&
+    typeof vb === 'object' &&
+    vb !== null
+  ) {
+    if (stack !== null) {
+      stack.push(va, vb);
+      return true;
     }
+    return compareObjects(va, vb, nextDepth, seen, null);
   }
-  return true;
-}
-
-/**
- * @param {Map<any, any>} a
- * @param {Map<any, any>} b
- * @param {number} depth
- * @param {Map<object, Set<object>> | undefined} seen
- * @returns {boolean}
- */
-function deepEqualMap(a, b, depth, seen) {
-  if (a.size !== b.size) return false;
-  if (depth >= 2) {
-    if (seen === undefined) seen = new Map();
-    if (markSeen(a, b, seen)) return true;
-    if (depth >= 64) return deepEqualIterative(a, b, seen);
-  }
-  const nextDepth = depth + 1;
-  for (const [key, va] of a) {
-    if (!b.has(key)) return false;
-    const vb = b.get(key);
-    if (va === vb) continue;
-    if (
-      typeof va === 'object' &&
-      va !== null &&
-      typeof vb === 'object' &&
-      vb !== null
-    ) {
-      if (!deepEqualRec(va, vb, nextDepth, seen)) return false;
-    } else if (!(va !== va && vb !== vb)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/**
- * @param {Set<any>} a
- * @param {Set<any>} b
- * @returns {boolean}
- */
-function deepEqualSet(a, b) {
-  if (a.size !== b.size) return false;
-  for (const value of a) {
-    if (!b.has(value)) return false;
-  }
-  return true;
+  return va !== va && vb !== vb;
 }
 
 /**
@@ -3166,9 +2479,10 @@ function deepEqualSet(a, b) {
  * @param {any} b
  * @param {number} depth
  * @param {Map<object, Set<object>> | undefined} seen
+ * @param {any[] | null} stack
  * @returns {boolean}
  */
-function deepEqualRec(a, b, depth, seen) {
+function compareObjects(a, b, depth, seen, stack) {
   const ctor = a.constructor;
   if (ctor !== b.constructor) return false;
 
@@ -3176,43 +2490,22 @@ function deepEqualRec(a, b, depth, seen) {
     if (depth >= 2) {
       if (seen === undefined) seen = new Map();
       if (markSeen(a, b, seen)) return true;
-      if (depth >= 64) return deepEqualIterative(a, b, seen);
-    }
-    let countA = 0;
-    const nextDepth = depth + 1;
-    for (const key in a) {
-      if (!hasOwn.call(a, key)) continue;
-      countA++;
-      if (!hasOwn.call(b, key)) return false;
-      const va = a[key];
-      const vb = b[key];
-      if (va === vb) continue;
-      if (
-        typeof va === 'object' &&
-        va !== null &&
-        typeof vb === 'object' &&
-        vb !== null
-      ) {
-        if (!deepEqualRec(va, vb, nextDepth, seen)) return false;
-      } else if (!(va !== va && vb !== vb)) {
-        return false;
+      if (stack === null && depth >= 64) {
+        return runIterative(a, b, 0, seen);
       }
     }
-    let countB = 0;
-    for (const key in b) {
-      if (hasOwn.call(b, key)) countB++;
-    }
-    return countA === countB;
+    return comparePlainObject(a, b, depth + 1, seen, stack);
   }
-
-  if (ctor === Array) return deepEqualArray(a, b, depth, seen);
+  if (ctor === Array) return compareNonPlain(a, b, 1, depth, seen, stack);
   if (ctor === Date) return a.getTime() === b.getTime();
   if (ctor === RegExp) return a.source === b.source && a.flags === b.flags;
-  if (ctor === Map) return deepEqualMap(a, b, depth, seen);
-  if (ctor === Set) return deepEqualSet(a, b);
+  if (ctor === Map) return compareNonPlain(a, b, 2, depth, seen, stack);
+  if (ctor === Set) {
+    if (a.size !== b.size) return false;
+    for (const value of a) if (!b.has(value)) return false;
+    return true;
+  }
 
-  // Reject null/non-function constructors (e.g. `{ constructor: null }`) and
-  // plain user classes that cannot be subclasses of Date/RegExp/Map/Set/Array.
   if (typeof ctor !== 'function') return false;
   const proto = ctor.prototype;
   if (
@@ -3221,131 +2514,116 @@ function deepEqualRec(a, b, depth, seen) {
   ) {
     return false;
   }
-
   if (a instanceof Date) return a.getTime() === b.getTime();
   if (a instanceof RegExp) return a.source === b.source && a.flags === b.flags;
-  if (a instanceof Map) return deepEqualMap(a, b, depth, seen);
-  if (a instanceof Set) return deepEqualSet(a, b);
-  if (Array.isArray(a)) return deepEqualArray(a, b, depth, seen);
-
+  if (Array.isArray(a)) return compareNonPlain(a, b, 1, depth, seen, stack);
+  if (a instanceof Map) return compareNonPlain(a, b, 2, depth, seen, stack);
+  if (a instanceof Set) {
+    if (a.size !== b.size) return false;
+    for (const value of a) if (!b.has(value)) return false;
+    return true;
+  }
   return false;
 }
 
 /**
- * Stack-safe iterative deep equality for arbitrarily deep object graphs.
- * @param {any} rootA
- * @param {any} rootB
+ * @param {any} a
+ * @param {any} b
+ * @param {number} kind 0 = plain object, 1 = array, 2 = map
  * @param {Map<object, Set<object>>} seen
  * @returns {boolean}
  */
-function deepEqualIterative(rootA, rootB, seen) {
+function runIterative(a, b, kind, seen) {
   /** @type {any[]} */
-  const stack = [rootA, rootB];
-  let first = true;
+  const work = [];
+  const ok =
+    kind === 0
+      ? comparePlainObject(a, b, 64, seen, work)
+      : compareContainer(a, b, kind, 64, seen, work);
+  if (!ok) return false;
+  while (work.length > 0) {
+    const y = work.pop();
+    const x = work.pop();
+    if (!compareObjects(x, y, 64, seen, work)) return false;
+  }
+  return true;
+}
 
-  while (stack.length > 0) {
-    const b = stack.pop();
-    const a = stack.pop();
+/**
+ * @param {any} a
+ * @param {any} b
+ * @param {number} kind 1 = array, 2 = map
+ * @param {number} depth
+ * @param {Map<object, Set<object>> | undefined} seen
+ * @param {any[] | null} stack
+ * @returns {boolean}
+ */
+function compareNonPlain(a, b, kind, depth, seen, stack) {
+  if (depth >= 2) {
+    if (seen === undefined) seen = new Map();
+    if (markSeen(a, b, seen)) return true;
+    if (stack === null && depth >= 64) return runIterative(a, b, kind, seen);
+  }
+  return compareContainer(a, b, kind, depth + 1, seen, stack);
+}
 
-    if (!first) {
-      if (a === b) continue;
-      if (
-        typeof a !== 'object' ||
-        a === null ||
-        typeof b !== 'object' ||
-        b === null
-      ) {
-        if (a !== a && b !== b) continue;
-        return false;
-      }
-      if (a.constructor !== b.constructor) return false;
-      if (a.constructor === Date) {
-        if (a.getTime() !== b.getTime()) return false;
-        continue;
-      }
-      if (a.constructor === RegExp) {
-        if (a.source !== b.source || a.flags !== b.flags) return false;
-        continue;
-      }
-      if (markSeen(a, b, seen)) continue;
-    } else {
-      first = false;
-    }
-
-    const ctor = a.constructor;
-    if (ctor === Array || Array.isArray(a)) {
-      const length = a.length;
-      if (length !== b.length) return false;
-      for (let i = length - 1; i >= 0; i--) {
-        const va = a[i];
-        const vb = b[i];
-        if (va === vb) continue;
-        if (
-          typeof va === 'object' &&
-          va !== null &&
-          typeof vb === 'object' &&
-          vb !== null
-        ) {
-          stack.push(va, vb);
-        } else if (!(va !== va && vb !== vb)) {
-          return false;
-        }
-      }
-    } else if (ctor === Object) {
-      let countA = 0;
-      for (const key in a) {
-        if (!hasOwn.call(a, key)) continue;
-        countA++;
-        if (!hasOwn.call(b, key)) return false;
-        const va = a[key];
-        const vb = b[key];
-        if (va === vb) continue;
-        if (
-          typeof va === 'object' &&
-          va !== null &&
-          typeof vb === 'object' &&
-          vb !== null
-        ) {
-          stack.push(va, vb);
-        } else if (!(va !== va && vb !== vb)) {
-          return false;
-        }
-      }
-      let countB = 0;
-      for (const key in b) {
-        if (hasOwn.call(b, key)) countB++;
-      }
-      if (countA !== countB) return false;
-    } else if (ctor === Map || a instanceof Map) {
-      if (a.size !== b.size) return false;
-      for (const [key, va] of a) {
-        if (!b.has(key)) return false;
-        const vb = b.get(key);
-        if (va === vb) continue;
-        if (
-          typeof va === 'object' &&
-          va !== null &&
-          typeof vb === 'object' &&
-          vb !== null
-        ) {
-          stack.push(va, vb);
-        } else if (!(va !== va && vb !== vb)) {
-          return false;
-        }
-      }
-    } else if (ctor === Set || a instanceof Set) {
-      if (a.size !== b.size) return false;
-      for (const value of a) {
-        if (!b.has(value)) return false;
-      }
-    } else if (a instanceof Date) {
-      if (a.getTime() !== b.getTime()) return false;
-    } else if (a instanceof RegExp) {
-      if (a.source !== b.source || a.flags !== b.flags) return false;
-    } else {
+/**
+ * @param {any} a
+ * @param {any} b
+ * @param {number} nextDepth
+ * @param {Map<object, Set<object>> | undefined} seen
+ * @param {any[] | null} stack
+ * @returns {boolean}
+ */
+function comparePlainObject(a, b, nextDepth, seen, stack) {
+  let countA = 0;
+  for (const key in a) {
+    if (!hasOwn.call(a, key)) continue;
+    countA++;
+    if (!hasOwn.call(b, key)) return false;
+    const va = a[key];
+    const vb = b[key];
+    if (va === vb) continue;
+    if (
+      typeof va === 'object' &&
+      va !== null &&
+      typeof vb === 'object' &&
+      vb !== null
+    ) {
+      if (stack !== null) stack.push(va, vb);
+      else if (!compareObjects(va, vb, nextDepth, seen, null)) return false;
+    } else if (!(va !== va && vb !== vb)) {
       return false;
     }
   }
+  let countB = 0;
+  for (const key in b) if (hasOwn.call(b, key)) countB++;
+  return countA === countB;
+}
 
+/**
+ * @param {any} a
+ * @param {any} b
+ * @param {number} kind 1 = array, 2 = map
+ * @param {number} nextDepth
+ * @param {Map<object, Set<object>> | undefined} seen
+ * @param {any[] | null} stack
+ * @returns {boolean}
+ */
+function compareContainer(a, b, kind, nextDepth, seen, stack) {
+  if (kind === 1) {
+    const len = a.length;
+    if (len !== b.length) return false;
+    for (let i = 0; i < len; i++) {
+      if (!equalEntry(a[i], b[i], nextDepth, seen, stack)) return false;
+    }
+    return true;
+  }
+  if (a.size !== b.size) return false;
+  for (const [key, va] of a) {
+    if (!b.has(key) || !equalEntry(va, b.get(key), nextDepth, seen, stack)) {
+      return false;
+    }
+  }
   return true;
 }

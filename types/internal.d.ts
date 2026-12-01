@@ -33,11 +33,7 @@ export interface InternalAsync extends InternalDerived {
   _depMap: Map<Cell<any>, InternalDepLink>;
   _asyncSourceCount: number;
   _inFlight: Promise<void> | null;
-  _activeDepth: number;
   _cleanEpoch: number;
   pending: SourceCell<boolean>;
   _hasConsumed(parent: AsyncCell<any>): boolean;
 }
-
-export type PublicCell = Cell<any>;
-export type PublicDerived = DerivedCell<any>;
