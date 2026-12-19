@@ -1,0 +1,22 @@
+{
+  "name": "cells-site",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "retend": "https://pkg.pr.new/retend@6e77198",
+    "retend-server": "https://pkg.pr.new/retend-server@6e77198",
+    "retend-web": "https://pkg.pr.new/retend-web@6e77198"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.5",
+    "typescript": "^5.8.3",
+    "vite": "^6.4.1"
+  }
+}
