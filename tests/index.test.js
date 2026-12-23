@@ -824,6 +824,96 @@ describe('Derived cells', () => {
 });
 
 describe('Batched effects', () => {
+	test('A listener never ends on a value older than the one it last heard', () => {
+		const chat = Cell.source('running');
+		const open = Cell.source(false);
+		const button = Cell.derived(() => (open.get() ? chat.get() : 'none'));
+		/** @type {string[]} */
+		const heard = [];
+		// Called first, and changes what the next listener is waiting to be told.
+		open.listen(() => chat.set('idle'));
+		button.listen((value) => heard.push(value));
+
+		Cell.batch(() => open.set(true));
+
+		expect(button.peek()).toBe('idle');
+		expect(heard).toEqual(['idle']);
+	});
+
+	test('A nested batch also replaces what outer listeners are waiting for', () => {
+		const chat = Cell.source('running');
+		const open = Cell.source(false);
+		const title = Cell.source('');
+		const button = Cell.derived(() => (open.get() ? chat.get() : 'none'));
+		/** @type {string[]} */
+		const heard = [];
+		open.listen(() =>
+			Cell.batch(() => {
+				title.set('Done');
+				chat.set('idle');
+			})
+		);
+		title.listen(() => {});
+		button.listen((value) => heard.push(value));
+
+		Cell.batch(() => open.set(true));
+
+		expect(heard).toEqual(['idle']);
+	});
+
+	test('Listeners that set other cells leave every listener on the current value', () => {
+		/** @param {number} seed */
+		const generator = (seed) => {
+			let state = seed >>> 0;
+			return (/** @type {number} */ limit) => {
+				state = (state + 0x6d2b79f5) >>> 0;
+				let t = state;
+				t = Math.imul(t ^ (t >>> 15), t | 1);
+				t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+				return ((t ^ (t >>> 14)) >>> 0) % limit;
+			};
+		};
+		for (let seed = 1; seed <= 2000; seed++) {
+			const random = generator(seed);
+			const sources = Array.from({ length: 4 }, () => Cell.source(random(3)));
+			/** @type {Cell<number>[]} */
+			const cells = [...sources];
+			// Each reads a gate, then one of two branches, so dependencies keep changing.
+			for (let i = 0; i < 7; i++) {
+				const pick = () => cells[random(4 + i)];
+				const [gate, left, right, other] = [pick(), pick(), pick(), pick()];
+				cells.push(
+					Cell.derived(() =>
+						gate.get() % 2 === 0
+							? left.get()
+							: (right.get() + other.get()) % 3
+					)
+				);
+			}
+			const heard = cells.map((cell) => cell.peek());
+			cells.forEach((cell, i) => cell.listen((value) => (heard[i] = value)));
+			const target = sources[random(4)];
+			let writes = 6;
+			cells[4 + random(7)].listen(() => {
+				if (writes-- <= 0) return;
+				const write = () => target.set((target.peek() + 1) % 3);
+				if (random(2) === 0) write();
+				else Cell.batch(write);
+			});
+			for (let step = 0; step < 14; step++) {
+				const change = () => {
+					for (let n = random(3); n >= 0; n--)
+						sources[random(4)].set(random(3));
+				};
+				if (random(2) === 0) change();
+				else Cell.batch(change);
+				expect(heard, `seed ${seed} step ${step}`).toEqual(
+					cells.map((cell) => cell.peek())
+				);
+			}
+		}
+	});
+
 	test('Batched effects should run only once', () => {
 		const callback = vi.fn();
 
@@ -4546,6 +4636,39 @@ describe('Cell.composite', () => {
 });
 
 describe('Cell.task()', () => {
+	test('runWith settles when a listener of pending throws', async () => {
+		const runnerListeners = process.listeners('unhandledRejection');
+		process.removeAllListeners('unhandledRejection');
+		/** @type {any[]} */
+		const reported = [];
+		process.on('unhandledRejection', (error) => reported.push(error));
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			const late = () => new Promise((resolve) => setTimeout(resolve, 20, 'hung'));
+			for (const fails of [false, true]) {
+				const task = Cell.task(async () => {
+					if (fails) throw new Error('task failed');
+					return 'done';
+				});
+				task.pending.listen((pending) => {
+					if (!pending) throw new Error('listener failed');
+				});
+				const result = await Promise.race([task.runWith(null), late()]);
+				expect(result).toBe(fails ? null : 'done');
+				expect(task.pending.peek()).toBe(false);
+				expect(await Promise.race([task.peek(), late()])).toBe(result);
+			}
+			await late();
+			// The listener's own error is still reported.
+			expect(reported.length).toBe(2);
+		} finally {
+			consoleError.mockRestore();
+			process.removeAllListeners('unhandledRejection');
+			for (const listener of runnerListeners)
+				process.on('unhandledRejection', listener);
+		}
+	});
+
 	test('should create an AsyncTaskCell', () => {
 		const task = Cell.task(async (input) => input * 2);
 		expect(task).toBeDefined();

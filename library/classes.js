@@ -71,6 +71,20 @@ let BATCH_VAL0 = undefined;
 let BATCHED_EFFECTS = null;
 /** @type {Map<Function, any> | null} */
 let BATCHED_EFFECTS_SPARE = null;
+/**
+ * What finished batches have yet to call, innermost last. An effect they call can set other cells,
+ * which calls later effects with newer values; those must not then get the older ones queued here.
+ * @type {Map<Function, any>[]}
+ */
+const FLUSHING_EFFECTS = [];
+
+/**
+ * Drops the value `fn` was still to be called with, because a newer one is on its way to it.
+ * @param {Function} fn
+ */
+function supersedeQueuedEffect(fn) {
+  for (let i = 0; i < FLUSHING_EFFECTS.length; i++) FLUSHING_EFFECTS[i].delete(fn);
+}
 
 /**
  * Queues an effect callback for batch execution (deduplicated, preserving order).
@@ -78,6 +92,7 @@ let BATCHED_EFFECTS_SPARE = null;
  * @param {any} value
  */
 function queueBatchedEffect(fn, value) {
+  if (FLUSHING_EFFECTS.length > 0) supersedeQueuedEffect(fn);
   if (BATCHED_EFFECTS !== null) {
     BATCHED_EFFECTS.set(fn, value);
     return;
@@ -1100,6 +1115,7 @@ export class Cell {
     if (BATCH_NESTING_LEVEL > 0) {
       queueBatchedEffect(watcher, wvalue);
     } else {
+      if (FLUSHING_EFFECTS.length > 0) supersedeQueuedEffect(watcher);
       try {
         watcher(wvalue);
       } catch (e) {
@@ -1135,6 +1151,7 @@ export class Cell {
         }
       } else {
         for (let i = 0, len = cbs.length; i < len; i++) {
+          if (FLUSHING_EFFECTS.length > 0) supersedeQueuedEffect(cbs[i]);
           try {
             cbs[i](wvalue);
           } catch (e) {
@@ -1470,14 +1487,16 @@ export class Cell {
         } else if (BATCHED_EFFECTS !== null) {
           const effects = BATCHED_EFFECTS;
           BATCHED_EFFECTS = null;
+          FLUSHING_EFFECTS.push(effects);
           effects.forEach((effectValue, effect) => {
+            effects.delete(effect);
             try {
               effect(effectValue);
             } catch (e) {
               cellErrors.push(toError(e));
             }
           });
-          effects.clear();
+          FLUSHING_EFFECTS.pop();
           if (BATCHED_EFFECTS_SPARE === null) {
             BATCHED_EFFECTS_SPARE = effects;
           }
@@ -1971,43 +1990,57 @@ export class AsyncCell extends DerivedCell {
       const finishPending = (err) => {
         const resolvePending = this.#resolvePending;
         this.#resolvePending = undefined;
-        if (err !== undefined) {
-          Cell.batch(() => {
+        try {
+          if (err !== undefined) {
+            Cell.batch(() => {
+              this.pending.set(false);
+              this.error.set(err);
+            });
+          } else {
             this.pending.set(false);
-            this.error.set(err);
-          });
-        } else {
-          this.pending.set(false);
+          }
+        } finally {
+          resolvePending?.();
         }
-        resolvePending?.();
       };
 
+      // A listener of `pending` or `error` can throw. Its error is still reported, but whoever
+      // awaits this run must not be left waiting for it.
       /** @type {Promise<T>} */
       const current = new Promise((resolve) => {
         abandonComputation = () => {
           if (settled) return;
           settled = true;
-          if (currentRunId === runId) finishPending();
-          resolve(lastStablePromise);
+          try {
+            if (currentRunId === runId) finishPending();
+          } finally {
+            resolve(lastStablePromise);
+          }
         };
 
         /** @param {T} value */
         const onFulfilled = (value) => {
           if (settled) return;
           settled = true;
-          if (currentRunId === runId) {
-            changed = !valuesEqual(lastStableValue, value);
-            finishPending();
+          try {
+            if (currentRunId === runId) {
+              changed = !valuesEqual(lastStableValue, value);
+              finishPending();
+            }
+          } finally {
+            resolve(value);
           }
-          resolve(value);
         };
 
         /** @param {any} error */
         const onRejected = (error) => {
           if (settled) return;
           settled = true;
-          if (currentRunId === runId) finishPending(error);
-          resolve(lastStablePromise);
+          try {
+            if (currentRunId === runId) finishPending(error);
+          } finally {
+            resolve(lastStablePromise);
+          }
         };
 
         try {
